@@ -216,8 +216,14 @@ it. The check protects against web pages, not against local programs.
   not verified against domain ownership. Users can add and revoke key records
   but not delete or revive them; deleting an organization still removes them,
   and a revoked public key can be added again under another client id.
-- Request limits are per peer address. Behind a reverse proxy every caller
-  shares one. The worker does not terminate TLS.
+- Request limits are per connecting address. Behind a reverse proxy every caller
+  shares one unless `TENON_TRUST_PROXY` (`fly` or `xff`) names which header to
+  believe. Those headers are only as good as the network: a caller who reaches
+  the worker without passing the proxy picks its own address and escapes the
+  limit. `xff` skips private hops, so a caller already inside the private network
+  can do the same. Setting it also makes a loopback worker count as networked for
+  the `GITHUB_TOKEN` rule. A proxy in front of a loopback worker with the setting
+  off is not detected. The worker does not terminate TLS.
 - Completed scans, including code snippets from private repositories, are stored
   unencrypted in `.tenon/worker-cache.db`. Only repositories GitHub confirms as
   public are listed in the directory or served without the operator token.

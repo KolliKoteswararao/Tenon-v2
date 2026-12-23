@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tenon_worker::github::GitHub;
-use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app, check_exposure};
+use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, TrustProxy, app, check_exposure};
 
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8788";
 
@@ -30,7 +30,13 @@ async fn run() -> Result<(), String> {
         );
     }
     let operator_token = variable("TENON_OPERATOR_TOKEN");
-    check_exposure(address, token.is_some(), operator_token.is_some())?;
+    let trust_proxy = TrustProxy::parse(variable("TENON_TRUST_PROXY").as_deref())?;
+    check_exposure(
+        address,
+        token.is_some(),
+        operator_token.is_some(),
+        trust_proxy,
+    )?;
     let ingest_tokens = list("TENON_INGEST_TOKEN_SHA256").unwrap_or_default();
     if ingest_tokens.is_empty() {
         eprintln!("tenon-worker: TENON_INGEST_TOKEN_SHA256 is not set: /v1/ingest is off");
@@ -47,6 +53,7 @@ async fn run() -> Result<(), String> {
         allowed_hosts: list("TENON_WORKER_ALLOWED_HOSTS").unwrap_or_default(),
         operator_token,
         public_bind: !address.ip().is_loopback(),
+        trust_proxy,
         limits: Limits::default(),
     })?;
     let listener = tokio::net::TcpListener::bind(address)

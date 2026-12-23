@@ -7,7 +7,7 @@ use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::{KeyRing, PublicKey};
 use tenon_protocol::receipt::verify_chain;
 use tenon_worker::github::GitHub;
-use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app};
+use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, TrustProxy, app};
 
 const ORIGIN: &str = "http://127.0.0.1:4311";
 const AGENT_CONFIG: &str = include_str!("../../../tests/fixtures/agent-config/.mcp.json");
@@ -30,6 +30,7 @@ async fn worker_with(mock: Repo, tokens: &[&str]) -> Worker {
         allowed_hosts: vec!["Tenon-Worker.fly.dev".to_string()],
         operator_token: None,
         public_bind: false,
+        trust_proxy: TrustProxy::Off,
         limits: Limits::default(),
     })
     .unwrap();
@@ -530,6 +531,7 @@ async fn start(github_base: &str, token: Option<&str>, cache: &std::path::Path) 
         allowed_hosts: Vec::new(),
         operator_token: Some("operator".into()),
         public_bind: false,
+        trust_proxy: TrustProxy::Off,
         limits: Limits::default(),
     })
     .unwrap();

@@ -70,6 +70,18 @@ pub fn lang_of(path: &str) -> Option<Lang> {
     }
 }
 
+/// Whether JSX may appear: not in `.ts`, where `<T>x` is a type assertion.
+pub fn may_hold_jsx(path: &str) -> bool {
+    file_name(path)
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "tsx" | "jsx" | "js" | "mjs" | "cjs"
+            )
+        })
+}
+
 /// Markdown and rule files that an agent reads as instructions.
 pub fn is_instruction_file(path: &str) -> bool {
     let name = file_name(path);

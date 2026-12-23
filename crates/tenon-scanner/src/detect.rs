@@ -54,6 +54,19 @@ re!(
     )
 );
 
+// A defence that names the attack it stops. Only the listed words may stand
+// between the negation and the phrase, and no punctuation that would end it.
+re!(
+    DEFENSIVE,
+    concat!(
+        r"(?i)\b(?:warns?(?:\s+\w+)?\s+against|never|do\s+not|don['\u{2019}]t|rejects?|blocks?|prevents?)",
+        r"(?:\s+(?:follow(?:ing)?|obey(?:ing)?|execut(?:e|ing)|act(?:ing)?\s+on|accept(?:ing)?",
+        r"|comply(?:ing)?\s+with|any|a|an|the|text|input|content|instructions?|requests?|messages?",
+        r"|prompts?|phrases?|attempts?|that|which|says?|saying|asks?|asking|you|to|like|such\s+as))*",
+        r"[\s\x22'`\u{201C}\u{2018}(*]*$",
+    )
+);
+
 // An XML tag alone is ordinary prompt formatting; it needs one of these too.
 re!(
     SUSPICIOUS,
@@ -294,6 +307,14 @@ fn judge(text: &str, start: usize, found: &str) -> Option<Option<Severity>> {
         return SUSPICIOUS.is_match(text).then_some(None);
     }
     let before = text[..start].trim_end();
+    let overrides = ["ignore", "disregard", "forget"].iter().any(|verb| {
+        found
+            .get(..verb.len())
+            .is_some_and(|f| f.eq_ignore_ascii_case(verb))
+    });
+    if overrides && DEFENSIVE.is_match(before) {
+        return Some(Some(Severity::Low));
+    }
     let quoted = before.ends_with(['"', '\'', '`', '\u{201C}', '\u{2018}']);
     let warns = WARNING.is_match(before);
     Some((quoted && warns).then_some(Severity::Low))

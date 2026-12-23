@@ -9,6 +9,7 @@
 //! Quote characters survive in both, and template/f-string interpolations stay
 //! code.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +33,19 @@ pub struct Masked {
 /// input cannot exhaust the stack.
 const MAX_DEPTH: usize = 64;
 
+/// How far a tag's type arguments are followed.
+const MAX_TYPE_ARGUMENTS: usize = 256;
+
 struct Lexer<'a> {
     src: &'a [u8],
     code: Vec<u8>,
     no_comments: Vec<u8>,
     unterminated: bool,
+    /// The file may hold JSX, whose prose is neither strings nor comments.
+    jsx: bool,
+    /// Where a `<` turned out not to open an element. What follows it is lexed
+    /// again as JavaScript, and must not be tried again from each level above.
+    not_elements: HashSet<usize>,
 }
 
 fn blank(view: &mut [u8], range: Range<usize>) {
@@ -58,6 +67,22 @@ enum Previous {
     Punct(u8),
     Keyword,
     Value,
+}
+
+/// Whether a `<` here is where an expression starts, not a comparison or a
+/// type argument.
+fn may_open_element(previous: Previous) -> bool {
+    match previous {
+        Previous::Start | Previous::Keyword => true,
+        // In a file that may hold JSX, `<` after any other operator can only
+        // open an element.
+        Previous::Punct(p) => !matches!(p, b')' | b']' | b'<'),
+        Previous::Value => false,
+    }
+}
+
+fn starts_name(byte: u8) -> bool {
+    is_word(byte) && !byte.is_ascii_digit()
 }
 
 impl Lexer<'_> {
@@ -142,6 +167,136 @@ impl Lexer<'_> {
         None
     }
 
+    fn name_end(&self, mut i: usize) -> usize {
+        while is_word(self.at(i)) || matches!(self.at(i), b'-' | b'.' | b':') {
+            i += 1;
+        }
+        i
+    }
+
+    fn space_end(&self, mut i: usize) -> usize {
+        while self.at(i).is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    /// Skips whitespace and comments inside a tag, blanking the comments.
+    fn tag_space_end(&mut self, mut i: usize) -> usize {
+        loop {
+            i = self.space_end(i);
+            let end = if self.starts(i, b"//") {
+                self.line_end(i)
+            } else if self.starts(i, b"/*") {
+                self.block_comment_end(i, false)
+            } else {
+                return i;
+            };
+            self.comment(i..end);
+            i = end;
+        }
+    }
+
+    /// End of the JSX element or fragment opening at `i`, or `None` if what is
+    /// there is not one (`<T,>(x)`, say).
+    fn element(&mut self, i: usize, depth: usize) -> Option<usize> {
+        if self.not_elements.contains(&i) {
+            return None;
+        }
+        let end = self.tag(i, depth);
+        if end.is_none() {
+            self.not_elements.insert(i);
+        }
+        end
+    }
+
+    fn tag(&mut self, i: usize, depth: usize) -> Option<usize> {
+        if self.at(i + 1) == b'>' {
+            return Some(self.children(i + 2, depth));
+        }
+        if !starts_name(self.at(i + 1)) {
+            return None;
+        }
+        let mut j = self.name_end(i + 1);
+        // `<List<string> items={x}>`.
+        if self.at(j) == b'<' {
+            let mut open = 0usize;
+            let limit = self.src.len().min(j + MAX_TYPE_ARGUMENTS);
+            while j < limit {
+                match self.src[j] {
+                    b'<' => open += 1,
+                    b'>' if self.src[j - 1] != b'=' => open -= 1,
+                    _ => {}
+                }
+                j += 1;
+                if open == 0 {
+                    break;
+                }
+            }
+        }
+        let first = self.space_end(j);
+        if self.starts(first, b"extends") && !is_word(self.at(first + 7)) {
+            return None;
+        }
+        while j < self.src.len() {
+            j = self.tag_space_end(j);
+            if self.starts(j, b"/>") {
+                return Some(j + 2);
+            } else if self.at(j) == b'>' {
+                return Some(self.children(j + 1, depth));
+            } else if self.at(j) == b'{' && depth < MAX_DEPTH {
+                j = self.js(j + 1, depth + 1) + 1;
+            } else if starts_name(self.at(j)) {
+                let after = self.name_end(j);
+                j = self.tag_space_end(after);
+                if self.at(j) != b'=' {
+                    continue;
+                }
+                j = self.tag_space_end(j + 1);
+                let quote = self.at(j);
+                if matches!(quote, b'"' | b'\'') {
+                    // An attribute value has no escapes and may span lines.
+                    let end = self.closing(j + 1, &[quote], false, true)?;
+                    self.string(j + 1..end);
+                    j = end + 1;
+                } else if quote == b'<' && depth < MAX_DEPTH {
+                    j = self.element(j, depth + 1)?;
+                } else if quote != b'{' {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Reads the children of an element from `i`, returning the index after its
+    /// closing tag. Text is left as written; only `{...}` and tags are lexed.
+    fn children(&mut self, mut i: usize, depth: usize) -> usize {
+        while i < self.src.len() {
+            let byte = self.src[i];
+            if byte == b'{' && depth < MAX_DEPTH {
+                i = self.js(i + 1, depth + 1) + 1;
+            } else if self.starts(i, b"</") {
+                while i < self.src.len() && self.src[i] != b'>' {
+                    i += 1;
+                }
+                return (i + 1).min(self.src.len());
+            } else if byte == b'<' {
+                if depth >= MAX_DEPTH {
+                    // Too deep to follow: hide nothing anywhere in the file.
+                    self.unterminated = true;
+                    return self.src.len();
+                }
+                i = self.element(i, depth + 1).unwrap_or(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        self.src.len()
+    }
+
     /// Lexes JS from `i`. Inside an interpolation, returns at the unmatched `}`.
     fn js(&mut self, mut i: usize, depth: usize) -> usize {
         let mut braces = 0usize;
@@ -159,6 +314,14 @@ impl Lexer<'_> {
             } else if self.starts(i, b"/*") {
                 let end = self.block_comment_end(i, false);
                 self.comment(i..end);
+                i = end;
+            } else if byte == b'<'
+                && self.jsx
+                && depth < MAX_DEPTH
+                && may_open_element(previous)
+                && let Some(end) = self.element(i, depth)
+            {
+                previous = Previous::Value;
                 i = end;
             } else if byte == b'/' {
                 let allowed = match previous {
@@ -230,9 +393,8 @@ impl Lexer<'_> {
                     || (control && word == b"await");
                 previous = match word {
                     b"return" | b"typeof" | b"instanceof" | b"in" | b"of" | b"new" | b"delete"
-                    | b"void" | b"throw" | b"case" | b"do" | b"else" | b"yield" | b"await" => {
-                        Previous::Keyword
-                    }
+                    | b"void" | b"throw" | b"case" | b"do" | b"else" | b"yield" | b"await"
+                    | b"default" => Previous::Keyword,
                     _ => Previous::Value,
                 };
             } else {
@@ -421,11 +583,18 @@ impl Lexer<'_> {
 }
 
 pub fn mask(source: &str, lang: Lang) -> Masked {
+    mask_with(source, lang, false)
+}
+
+/// [`mask`] for a file that may hold JSX.
+pub fn mask_with(source: &str, lang: Lang, jsx: bool) -> Masked {
     let mut lexer = Lexer {
         src: source.as_bytes(),
         code: source.as_bytes().to_vec(),
         no_comments: source.as_bytes().to_vec(),
         unterminated: false,
+        jsx,
+        not_elements: HashSet::new(),
     };
     match lang {
         Lang::Js => {

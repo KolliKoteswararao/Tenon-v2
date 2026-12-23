@@ -36,6 +36,7 @@ services:
   #   TENON_OPERATOR_TOKEN        a long random string (openssl rand -hex 32)
   #   TENON_WORKER_ALLOWED_HOSTS  the worker's public host name
   #   TENON_WORKER_ORIGINS        the web app's origin, e.g. https://you.vercel.app
+  #   TENON_TRUST_PROXY           xff, so the rate limit counts visitors, not the proxy
   # With GITHUB_TOKEN set, only the operator token can scan, and the web app
   # does not send it: leave GITHUB_TOKEN empty for a public scanning site.
   tenon-worker:
@@ -49,6 +50,7 @@ services:
       TENON_OPERATOR_TOKEN: ${TENON_OPERATOR_TOKEN:-}
       TENON_WORKER_ALLOWED_HOSTS: ${TENON_WORKER_ALLOWED_HOSTS:-}
       TENON_WORKER_ORIGINS: ${TENON_WORKER_ORIGINS:-}
+      TENON_TRUST_PROXY: ${TENON_TRUST_PROXY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     volumes:
       - tenon-worker-state:/var/lib/tenon

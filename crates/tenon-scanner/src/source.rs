@@ -10,7 +10,8 @@ use std::ops::Range;
 use regex::Regex;
 
 use crate::context;
-use crate::lex::{Lang, mask};
+use crate::lex::{Lang, mask_with};
+use crate::paths::may_hold_jsx;
 
 pub struct Source<'a> {
     pub path: &'a str,
@@ -95,7 +96,7 @@ fn names(code: &str) -> Vec<Range<usize>> {
 
 impl<'a> Source<'a> {
     pub fn new(path: &'a str, lang: Lang, raw: &str) -> Self {
-        let masked = mask(raw, lang);
+        let masked = mask_with(raw, lang, may_hold_jsx(path));
         let (partners, commas) = brackets(&masked.code);
         Self {
             path,

@@ -9,7 +9,7 @@ use common::{Repo, github, repo, serve};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tenon_worker::github::GitHub;
-use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app, check_exposure};
+use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, TrustProxy, app, check_exposure};
 
 struct Worker {
     base: String,
@@ -21,6 +21,7 @@ struct Setup {
     token: Option<&'static str>,
     operator: Option<&'static str>,
     public_bind: bool,
+    trust_proxy: TrustProxy,
     limits: Limits,
 }
 
@@ -36,6 +37,7 @@ async fn start(github_base: &str, setup: Setup) -> Worker {
         allowed_hosts: Vec::new(),
         operator_token: setup.operator.map(str::to_string),
         public_bind: setup.public_bind,
+        trust_proxy: setup.trust_proxy,
         limits: setup.limits,
     })
     .unwrap();
@@ -139,11 +141,38 @@ async fn a_public_worker_with_a_github_token_only_scans_for_the_operator() {
 fn a_github_token_on_a_reachable_address_needs_an_operator_token() {
     let public = "0.0.0.0:8788".parse().unwrap();
     let loopback = "127.0.0.1:8788".parse().unwrap();
-    assert!(check_exposure(public, true, false).is_err());
-    assert!(check_exposure("[::]:1".parse().unwrap(), true, false).is_err());
-    assert!(check_exposure(public, true, true).is_ok());
-    assert!(check_exposure(public, false, false).is_ok());
-    assert!(check_exposure(loopback, true, false).is_ok());
+    assert!(check_exposure(public, true, false, TrustProxy::Off).is_err());
+    assert!(check_exposure("[::]:1".parse().unwrap(), true, false, TrustProxy::Off).is_err());
+    assert!(check_exposure(public, true, true, TrustProxy::Off).is_ok());
+    assert!(check_exposure(public, false, false, TrustProxy::Off).is_ok());
+    assert!(check_exposure(loopback, true, false, TrustProxy::Off).is_ok());
+}
+
+/// A trusted proxy means the network reaches this worker, whatever it binds.
+#[test]
+fn behind_a_trusted_proxy_loopback_needs_an_operator_token_too() {
+    let loopback = "127.0.0.1:8788".parse().unwrap();
+    for trust in [TrustProxy::Fly, TrustProxy::Xff] {
+        assert!(check_exposure(loopback, true, false, trust).is_err());
+        assert!(check_exposure(loopback, true, true, trust).is_ok());
+        assert!(check_exposure(loopback, false, false, trust).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_only_the_operator_spends_the_github_token() {
+    let setup = Setup {
+        token: Some("ghp"),
+        operator: Some("op-secret"),
+        trust_proxy: TrustProxy::Xff,
+        ..Setup::default()
+    };
+    let worker = worker(small(), setup).await;
+    let (status, body) = worker
+        .post("/v1/scan/stream", r#"{"repo": "octo/repo"}"#, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(worker.scan(Some("op-secret")).await.0, "result");
 }
 
 // ---- H9 ----
@@ -267,4 +296,48 @@ async fn internal_errors_do_not_reach_clients() {
     let (status, body) = worker.get("/v1/scans/octo/repo", None).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!body.contains("table") && !body.contains("scans"), "{body}");
+}
+
+/// The status of one rate-limited request carrying `header`.
+async fn knock(worker: &Worker, header: (&str, &str)) -> StatusCode {
+    let request = Client::new()
+        .post(format!("{}/v1/analyze/config", worker.base))
+        .header(header.0, header.1)
+        .body("{");
+    send(request).await.0
+}
+
+async fn one_a_minute(trust_proxy: TrustProxy) -> Worker {
+    let limits = Limits {
+        requests_per_minute: 1,
+        ..Limits::default()
+    };
+    let setup = Setup {
+        trust_proxy,
+        limits,
+        ..Setup::default()
+    };
+    worker(Repo::default(), setup).await
+}
+
+#[tokio::test]
+async fn a_forwarded_address_gets_its_own_bucket_only_when_the_proxy_is_trusted() {
+    for (trust, name, shared) in [
+        (TrustProxy::Off, "x-forwarded-for", true),
+        (TrustProxy::Off, "fly-client-ip", true),
+        (TrustProxy::Xff, "x-forwarded-for", false),
+        (TrustProxy::Fly, "fly-client-ip", false),
+        (TrustProxy::Fly, "x-forwarded-for", true),
+    ] {
+        let worker = one_a_minute(trust).await;
+        let first = knock(&worker, (name, "203.0.113.1")).await;
+        assert_eq!(first, StatusCode::BAD_REQUEST, "{trust:?} {name}");
+        let second = knock(&worker, (name, "203.0.113.2")).await;
+        let expected = if shared {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(second, expected, "{trust:?} {name}");
+    }
 }

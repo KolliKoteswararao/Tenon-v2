@@ -1,4 +1,7 @@
-use tenon_scanner::lex::{Lang, mask};
+mod common;
+
+use common::{MCP_TS, lines, scan, silent};
+use tenon_scanner::lex::{Lang, mask, mask_with};
 
 /// Masking must never move anything: same length, same newlines.
 fn code(lang: Lang, source: &str) -> String {
@@ -87,4 +90,60 @@ fn rust_raw_strings_lifetimes_and_nested_comments() {
 fn multibyte_text_is_masked_without_moving_offsets() {
     let out = code(Lang::Js, "const s = \"héllo — 🚀\"; // né\neval(x)");
     assert!(out.ends_with("eval(x)"));
+}
+
+/// C3: prose in JSX is not JavaScript, so nothing in it may open a string or a
+/// comment that swallows the `{...}` expression beside it.
+#[test]
+fn jsx_prose_cannot_hide_an_expression() {
+    for body in [
+        "<p>don't {eval(a.code)} can't</p>",
+        "<p>Note: 'quoted {eval(a.code)}'</p>",
+        "<p>see http://x {eval(a.code)}</p>",
+        "<p>/* {eval(a.code)} */</p>",
+        "<>a ` {eval(a.code)} ` b</>",
+        "<div title=\"it's\" {...a}><br />don't {eval(a.code)} can't</div>",
+        "0 + <p>don't {eval(a.code)} can't</p>",
+        "[...<p>don't {eval(a.code)} can't</p>]",
+        "<a icon=<b />>don't {eval(a.code)} can't</a>",
+        "<a t=/* c */'x'>don't {eval(a.code)} can't</a>",
+        "<a t // c\n=\n'x'>don't {eval(a.code)} can't</a>",
+        "<ul>{a.list.map((x) => <li key={x}>it's {eval(x)}, isn't it</li>)}</ul>",
+    ] {
+        let source = format!("{MCP_TS}export const V = (a: any) => ({body});\n");
+        for path in ["src/v.tsx", "src/v.jsx", "src/v.js"] {
+            let report = scan(&[(path, &source)]);
+            assert_eq!(lines(&report, "TENON-EXEC-01").len(), 1, "{path}: {body}");
+            assert!(matches!(report.grade.as_str(), "D" | "F"), "{body}");
+        }
+    }
+}
+
+/// Reading JSX must not stop real strings and comments from being blanked.
+#[test]
+fn jsx_files_still_blank_strings_and_comments() {
+    for body in [
+        "const s = 'eval(a)'; // eval(b)",
+        "const v = <a title=\"eval(c)\" /* eval(d) */>{'eval(e)'}{/* eval(f) */}</a>;",
+        "const id = <T,>(x: T) => x; const s = 'eval(g)';",
+        "const g = <T extends object>(x: T) => x; const s = 'eval(h)';",
+        "if (i<n && m > 'eval(i)') {} // eval(j)",
+        "const v = <p>text</p>; const s = 'eval(k)';",
+    ] {
+        let source = format!("{MCP_TS}{body}\n");
+        silent("TENON-EXEC-01", "src/v.tsx", &source);
+    }
+}
+
+/// H9: what only looks like a tag is lexed again as JavaScript, which must not
+/// multiply with nesting or rescan the file from every `<`.
+#[test]
+fn hostile_jsx_lexes_in_linear_time() {
+    let nested = format!("x = {}{};", "<a b={".repeat(60), "} !>".repeat(60));
+    let generics = "x = <a<".repeat(100_000);
+    for source in [nested, generics] {
+        let start = std::time::Instant::now();
+        mask_with(&source, Lang::Js, true);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
 }

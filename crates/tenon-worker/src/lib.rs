@@ -15,4 +15,4 @@ mod scan;
 mod simulate;
 
 pub use api::{AppState, DEFAULT_ORIGINS, Settings, app, check_exposure};
-pub use limit::Limits;
+pub use limit::{Limits, TrustProxy};

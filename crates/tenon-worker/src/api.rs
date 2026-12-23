@@ -20,7 +20,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use crate::cache::Cache;
 use crate::github::{GitHub, GitHubError};
 use crate::ingest::IngestToken;
-use crate::limit::{Limits, RateLimiter};
+use crate::limit::{Limits, RateLimiter, TrustProxy};
 use crate::{analyze, attest, directory, ingest, scan, simulate};
 
 /// Where the web app runs in development.
@@ -42,6 +42,8 @@ pub struct Settings {
     pub operator_token: Option<String>,
     /// The worker listens beyond this machine.
     pub public_bind: bool,
+    /// The proxy whose word is taken for the caller's address.
+    pub trust_proxy: TrustProxy,
     pub limits: Limits,
 }
 
@@ -51,11 +53,14 @@ pub fn check_exposure(
     address: SocketAddr,
     has_github_token: bool,
     has_operator_token: bool,
+    trust_proxy: TrustProxy,
 ) -> Result<(), String> {
-    if !address.ip().is_loopback() && has_github_token && !has_operator_token {
+    let reachable = !address.ip().is_loopback() || trust_proxy != TrustProxy::Off;
+    if reachable && has_github_token && !has_operator_token {
         return Err(format!(
             "refusing to listen on {address} with GITHUB_TOKEN set and no TENON_OPERATOR_TOKEN: \
-             anyone who can reach it could scan whatever that token can read"
+             anyone who can reach it, directly or through a proxy, could scan whatever that \
+             token can read"
         ));
     }
     Ok(())
@@ -73,6 +78,7 @@ pub struct AppState {
     /// SHA-256 of the operator token.
     operator: Option<String>,
     public_bind: bool,
+    trust_proxy: TrustProxy,
     pub(crate) limits: Limits,
     scans: Arc<Semaphore>,
     rates: RateLimiter,
@@ -116,7 +122,9 @@ impl AppState {
             origins: settings.origins,
             allowed_hosts: settings.allowed_hosts,
             operator,
-            public_bind: settings.public_bind,
+            // A proxy that is trusted brings the network to a loopback bind.
+            public_bind: settings.public_bind || settings.trust_proxy != TrustProxy::Off,
+            trust_proxy: settings.trust_proxy,
             scans: Arc::new(Semaphore::new(settings.limits.concurrent_scans)),
             rates: RateLimiter::new(settings.limits.requests_per_minute),
             limits: settings.limits,
@@ -316,10 +324,13 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
         preflight
     } else if request.method() == Method::POST
         && !state.rates.allow(
-            request
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|peer| peer.0.ip()),
+            state.trust_proxy.client_ip(
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|peer| peer.0.ip()),
+                request.headers(),
+            ),
         )
     {
         ApiError::new(

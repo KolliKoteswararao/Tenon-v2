@@ -62,6 +62,15 @@ your agent runs.
 | `TENON_WORKER_ALLOWED_HOSTS` | The worker's host name, such as `tenon-worker.fly.dev` |
 | `TENON_WORKER_ORIGINS` | The web app's origin, such as `https://your-app.vercel.app` |
 | `GITHUB_TOKEN` | Leave unset for a public site, see below |
+| `TENON_TRUST_PROXY` | `off` (default), `fly` or `xff`, see below |
+
+The worker allows 60 `POST` requests a minute per connecting address. Behind a
+proxy every visitor connects from the proxy's address and shares that allowance.
+`TENON_TRUST_PROXY=fly` counts by `Fly-Client-IP`; `xff` counts by the rightmost
+`X-Forwarded-For` hop that is not a private address (Railway, or your own TLS
+proxy, which must append to that header). Set it only when nothing can reach the
+worker except through that proxy, or callers choose their own address. With it
+set, the worker treats itself as networked even on `127.0.0.1`.
 
 With `GITHUB_TOKEN` set on a networked worker, only a request carrying the
 operator token may scan, and the web app does not send it. Without it, scans
@@ -90,7 +99,7 @@ fly launch --no-deploy --dockerfile deploy/Dockerfile.worker --internal-port 878
 ```
 
 ```powershell
-fly secrets set TENON_OPERATOR_TOKEN=<random> TENON_WORKER_ALLOWED_HOSTS=<app>.fly.dev TENON_WORKER_ORIGINS=https://<your-app>.vercel.app
+fly secrets set TENON_OPERATOR_TOKEN=<random> TENON_WORKER_ALLOWED_HOSTS=<app>.fly.dev TENON_WORKER_ORIGINS=https://<your-app>.vercel.app TENON_TRUST_PROXY=fly
 ```
 
 ```powershell
@@ -98,7 +107,8 @@ fly deploy
 ```
 
 **Railway:** create a service from the repository, set
-`RAILWAY_DOCKERFILE_PATH=deploy/Dockerfile.worker` and the variables above, and
+`RAILWAY_DOCKERFILE_PATH=deploy/Dockerfile.worker` and the variables above (with
+`TENON_TRUST_PROXY=xff`), and
 generate a domain with target port 8788.
 
 On Fly and Railway the worker's scan cache and signing key are lost at each
