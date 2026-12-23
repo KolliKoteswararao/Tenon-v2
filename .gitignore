@@ -21,3 +21,9 @@ $RECYCLE.BIN/
 
 # Tenon keys and receipts
 .tenon/
+
+# TypeScript incremental cache
+*.tsbuildinfo
+
+# Local preview config
+.claude/

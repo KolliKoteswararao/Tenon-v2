@@ -1,0 +1,180 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  --paper: #f7f6f2;
+  --surface: #fdfcfa;
+  --sunken: #efede6;
+  --ink: #16171a;
+  --muted: #585a61;
+  --line: #dcd9cf;
+  --line-strong: #bfbbae;
+  --clean: #157f4a;
+  --tainted: #b45309;
+  --block: #d94414;
+  --block-text: #b9380d;
+  --dot: #cfccc0;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --paper: #090a0c;
+  --surface: #101216;
+  --sunken: #16191e;
+  --ink: #ecebe6;
+  --muted: #9a9ca4;
+  --line: #23262d;
+  --line-strong: #383c45;
+  --clean: #3db878;
+  --tainted: #dd8a30;
+  --block: #f2663a;
+  --block-text: #f57a52;
+  --dot: #2a2e36;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-clean: var(--clean);
+  --color-tainted: var(--tainted);
+  --color-block: var(--block);
+  --color-block-text: var(--block-text);
+  --font-sans: var(--font-geist), system-ui, sans-serif;
+  --font-serif: var(--font-instrument), Georgia, serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .font-mono,
+  code,
+  pre {
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--ink);
+    color: var(--paper);
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  section[id] {
+    scroll-margin-top: 4.5rem;
+  }
+}
+
+/* The blueprint grid: faint everywhere, inked near the pointer. */
+.dot-grid::before,
+.dot-grid::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: radial-gradient(var(--dot) 1px, transparent 1.5px);
+  background-size: 22px 22px;
+  pointer-events: none;
+}
+.dot-grid::after {
+  background-image: radial-gradient(var(--ink) 1px, transparent 1.5px);
+  opacity: 0.45;
+  mask-image: radial-gradient(180px circle at var(--mx, -400px) var(--my, -400px), #000, transparent);
+}
+
+.shiki {
+  margin: 0;
+  padding: 0.875rem 1rem;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.7;
+}
+.shiki span {
+  color: var(--shiki-light);
+}
+:root[data-theme="dark"] .shiki span {
+  color: var(--shiki-dark);
+}
+
+/* React Flow, restyled to the instrument. */
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-edge-stroke: var(--line-strong);
+  --xy-edge-stroke-width: 1;
+  --xy-edge-label-background-color: var(--surface);
+  --xy-edge-label-color: var(--muted);
+}
+.react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+}
+.react-flow__edge-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.react-flow__attribution {
+  background: transparent;
+}
+.react-flow__attribution a {
+  color: var(--muted);
+}
+
+[cmdk-overlay] {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgb(9 10 12 / 0.45);
+}
+[cmdk-dialog] {
+  position: fixed;
+  top: 14vh;
+  left: 50%;
+  z-index: 61;
+  width: min(36rem, calc(100vw - 2rem));
+  transform: translateX(-50%);
+}
+[cmdk-group-heading] {
+  padding: 0.625rem 0.75rem 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+[cmdk-item] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+[cmdk-item][data-selected="true"] {
+  background: var(--sunken);
+}
+
+dialog::backdrop {
+  background: rgb(9 10 12 / 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition-duration: 0ms !important;
+  }
+}
