@@ -190,33 +190,47 @@ fn append(
         )
         .optional()?;
     let (last_seq, prev_hash) = head.unwrap_or((0, GENESIS_HASH.to_string()));
+    let (receipt, body_json) = seal(keypair, last_seq.unsigned_abs() + 1, prev_hash, event)?;
+    transaction.execute(
+        "INSERT INTO receipts (seq, session_id, body, hash, kid, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            last_seq + 1,
+            receipt.body.event.session_id,
+            body_json,
+            receipt.hash,
+            receipt.kid,
+            receipt.signature
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(receipt)
+}
+
+/// Chains and signs one event without storing it: [`ReceiptLog`] stores what
+/// this returns, and a simulation keeps it in memory only. The second value is
+/// the canonical body the hash covers.
+pub fn seal(
+    keypair: &Keypair,
+    seq: u64,
+    prev_hash: String,
+    event: Event,
+) -> Result<(Receipt, String), ReceiptError> {
     let body = ReceiptBody {
-        seq: last_seq.unsigned_abs() + 1,
+        seq,
         prev_hash,
         event,
     };
     let body_json = to_canonical_string(&body)?;
     let hash = body_hash(&body_json);
     let signature = keypair.sign_bytes(&signed_message(&hash));
-    transaction.execute(
-        "INSERT INTO receipts (seq, session_id, body, hash, kid, signature)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            last_seq + 1,
-            body.event.session_id,
-            body_json,
-            hash,
-            keypair.kid(),
-            signature
-        ],
-    )?;
-    transaction.commit()?;
-    Ok(Receipt {
+    let receipt = Receipt {
         body,
         hash,
         kid: keypair.kid().to_string(),
         signature,
-    })
+    };
+    Ok((receipt, body_json))
 }
 
 /// Re-checks every receipt from genesis and returns them in order.

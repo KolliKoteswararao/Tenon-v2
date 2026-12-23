@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tenon_worker::github::GitHub;
-use tenon_worker::{AppState, DEFAULT_ORIGINS, Settings, app};
+use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app, check_exposure};
 
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8788";
 
@@ -29,11 +29,8 @@ async fn run() -> Result<(), String> {
             "tenon-worker: GITHUB_TOKEN is not set: GitHub allows 60 API requests an hour and private repositories cannot be scanned"
         );
     }
-    if !address.ip().is_loopback() && token.is_some() {
-        eprintln!(
-            "tenon-worker: WARNING: reachable from the network with GITHUB_TOKEN set and no sign-in: anyone who can reach it can scan whatever that token can read"
-        );
-    }
+    let operator_token = variable("TENON_OPERATOR_TOKEN");
+    check_exposure(address, token.is_some(), operator_token.is_some())?;
     let ingest_tokens = list("TENON_INGEST_TOKEN_SHA256").unwrap_or_default();
     if ingest_tokens.is_empty() {
         eprintln!("tenon-worker: TENON_INGEST_TOKEN_SHA256 is not set: /v1/ingest is off");
@@ -48,12 +45,17 @@ async fn run() -> Result<(), String> {
         origins: list("TENON_WORKER_ORIGINS")
             .unwrap_or_else(|| DEFAULT_ORIGINS.map(String::from).to_vec()),
         allowed_hosts: list("TENON_WORKER_ALLOWED_HOSTS").unwrap_or_default(),
+        operator_token,
+        public_bind: !address.ip().is_loopback(),
+        limits: Limits::default(),
     })?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|e| format!("{address}: {e}"))?;
     eprintln!("tenon-worker: listening on http://{address}");
-    axum::serve(listener, app(state))
+    // The peer address is what the rate limit is counted against.
+    let service = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .await
         .map_err(|e| e.to_string())
 }

@@ -34,10 +34,11 @@ pub(crate) fn row(payload: &Payload) -> Value {
         "repo": payload.repo,
         "source": payload.source,
         "scanned_at_ms": payload.scanned_at_ms,
+        "scanned_at": payload.scanned_at,
         "grade": report.grade,
         "score": report.score,
         "trifecta": report.graph.trifecta,
-        "partial": payload.partial,
+        "partial": report.partial,
         "files_scanned": report.files_scanned,
         "total_repo_files": payload.total_repo_files,
         "findings": report.findings.len(),
@@ -46,10 +47,10 @@ pub(crate) fn row(payload: &Payload) -> Value {
     })
 }
 
-async fn samples() -> Result<Vec<Value>, ApiError> {
+async fn samples(state: &AppState) -> Result<Vec<Value>, ApiError> {
     let mut rows = Vec::new();
     for name in SAMPLES {
-        let payload = fixture(name).await?.ok_or_else(|| {
+        let payload = fixture(state, name).await?.ok_or_else(|| {
             ApiError::internal(format!("no sample {name} in {}", fixtures::OWNER))
         })?;
         rows.push(row(&payload));
@@ -62,7 +63,7 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Response {
         Ok(rows) => rows,
         Err(error) => return ApiError::internal(error).into_response(),
     };
-    match state.fixtures.get_or_try_init(samples).await {
+    match state.fixtures.get_or_try_init(|| samples(&state)).await {
         Ok(built_in) => {
             let scans: Vec<&Value> = cached.iter().chain(built_in).collect();
             json_response(StatusCode::OK, &json!({"scans": scans}))

@@ -80,6 +80,12 @@ pub fn is_instruction_file(path: &str) -> bool {
         && (name.ends_with(".md") || name.ends_with(".mdc")))
 }
 
+/// Formats in which a value needs no quotes.
+pub fn is_unquoted_config(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".yaml") || name.ends_with(".yml")
+}
+
 /// Non-source files worth reading: configuration, manifests and scripts.
 pub fn is_text_config(path: &str) -> bool {
     let name = file_name(path).to_ascii_lowercase();

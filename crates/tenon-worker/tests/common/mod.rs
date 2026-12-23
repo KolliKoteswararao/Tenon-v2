@@ -20,6 +20,10 @@ pub struct Repo {
     pub files: Vec<(String, String)>,
     /// Answer every request with this status, message and headers.
     pub fail: Option<Failure>,
+    /// Paths whose content is served as bytes that are not UTF-8.
+    pub binary: Vec<String>,
+    /// Answer the tree listing with this instead.
+    pub bad_tree: Option<&'static str>,
     /// Fail only content downloads.
     pub fail_blobs: bool,
     pub requests: Mutex<Vec<String>>,
@@ -61,6 +65,9 @@ async fn answer(State(repo): State<Arc<Repo>>, uri: Uri, headers: HeaderMap) -> 
         return refused(*status, message, extra);
     }
     if path.contains("/git/trees/") {
+        if let Some(body) = repo.bad_tree {
+            return body.into_response();
+        }
         let tree: Vec<Value> = repo
             .files
             .iter()
@@ -93,6 +100,7 @@ async fn answer(State(repo): State<Arc<Repo>>, uri: Uri, headers: HeaderMap) -> 
         repo.files.iter().find(|(p, _)| p == wanted)
     };
     match found {
+        Some((path, _)) if repo.binary.contains(path) => vec![0xff_u8, 0xfe, 0x00].into_response(),
         Some((_, content)) => content.clone().into_response(),
         None => refused(404, "Not Found", &[]),
     }

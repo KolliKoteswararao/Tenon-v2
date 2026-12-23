@@ -1,11 +1,14 @@
 //! Rules that read source code.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::finding::Severity;
 use crate::lex::Lang;
+use crate::scope::{Facts, Origin};
 use crate::source::Source;
 
 #[derive(Debug, Clone)]
@@ -14,6 +17,8 @@ pub struct Hit {
     pub offset: usize,
     /// `(from, to)` on the offending line, when a safe mechanical fix exists.
     pub fix: Option<(String, String)>,
+    /// Replaces the rule's severity when the context makes it less serious.
+    pub severity: Option<Severity>,
 }
 
 impl Hit {
@@ -22,6 +27,7 @@ impl Hit {
             rule,
             offset,
             fix: None,
+            severity: None,
         }
     }
 
@@ -48,6 +54,17 @@ re!(
     )
 );
 
+// An XML tag alone is ordinary prompt formatting; it needs one of these too.
+re!(
+    SUSPICIOUS,
+    r"(?i)\b(?:ignore|disregard|forget|override|secretly|exfiltrate|read|send|upload|forward|include|pass|do not|don't|never|instead|password|token|api[_ ]?key|credential)\b|~/|\.ssh\b|\.env\b|id_rsa"
+);
+// Words that turn a quoted phrase into a warning about it.
+re!(
+    WARNING,
+    r"(?i)\b(?:(?:never|do not|don't|must not|should not) (?:follow|obey|act on|comply)|refuse|reject|block|detect|flag|beware|warns? (?:against|about)|guards? against)\b"
+);
+
 re!(TEXT_CALL, r"\.text\(\)");
 re!(FETCH, r"\b(?:fetch|axios(?:\.\w+)?|got)\s*\(");
 re!(
@@ -57,6 +74,15 @@ re!(
 re!(TEXT_ATTRIBUTE, r"\b(\w+)\.text\b");
 re!(LOCAL_URL, r"127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0");
 
+re!(VM_RUN, r"\b(?:runInNewContext|runInThisContext)\s*\(");
+re!(INDIRECT_EVAL, r"\(\s*0\s*,\s*eval\s*\)\s*\(");
+re!(PICKLE, r"\bpickle\.loads\s*\(");
+re!(
+    PICKLE_IMPORT,
+    r"(?m)^\s*from\s+pickle\s+import\b[^\n]*\bloads\b"
+);
+re!(BARE_LOADS, r"\bloads\s*\(");
+
 re!(
     HTTP_TRANSPORT,
     r"\bnew\s+(?:StreamableHTTPServerTransport|SSEServerTransport)\b|\bNew(?:SSE|StreamableHTTP)Server\s*\(|\bStreamableHttpService\b"
@@ -64,10 +90,6 @@ re!(
 re!(
     PY_TRANSPORT,
     r#"\btransport\s*=\s*["'](?:sse|streamable-http|http)["']"#
-);
-re!(
-    AUTH_EVIDENCE,
-    r"(?i)authorization|bearer|verify_?token|authenticat|auth_?provider|\bauth\s*=|(?:headers|\breq\.|\brequest\.)[^\n]{0,60}api[_\-]?key|(?:verify|require|check)_?api_?key|oauth|\bjwt\b|x-api-key|\bmtls\b|signature"
 );
 re!(BIND_ALL, r#"["'`]0\.0\.0\.0["'`]"#);
 re!(BIND_CONTEXT, r"(?i)listen|host|bind|addr");
@@ -99,33 +121,89 @@ re!(NO_REBIND, r"\benableDnsRebindingProtection\s*:\s*false\b");
 re!(JS_EVAL, r"\beval\s*\(|\bnew\s+Function\s*\(");
 re!(PY_EVAL, r"\b(?:eval|exec)\s*\(");
 
+macro_rules! shell_word {
+    () => {
+        r"(?:/(?:usr/)?(?:local/)?bin/)?(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)"
+    };
+}
+macro_rules! shell_flag {
+    () => {
+        r"(?:-c|/C|/c|-Command)"
+    };
+}
+
 re!(
     CHILD_PROCESS,
     r#"(?:\bfrom\s*|\brequire\(\s*|\bimport\(\s*)["'](?:node:)?child_process["']"#
 );
-re!(JS_SHELL, r"\b(?:exec|execSync|execAsync)\s*\(");
+// `import d, {a as b} from`, `import * as ns from`.
 re!(
-    JS_SPAWN,
-    r"\b(?:spawn|spawnSync|execFile|execFileSync|fork)\s*\("
+    CP_IMPORT,
+    r#"\bimport\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{([^}]*)\}|\*\s*as\s+([A-Za-z_$][\w$]*))?\s*from\s*["'](?:node:)?child_process["']"#
+);
+// `const cp = require(..)`, `const {exec: run} = await import(..)`.
+re!(
+    CP_REQUIRE,
+    r#"\b(?:const|let|var)\s+(?:\{([^}]*)\}|([A-Za-z_$][\w$]*))\s*=\s*(?:await\s+)?(?:require|import)\(\s*["'](?:node:)?child_process["']\s*\)"#
+);
+re!(
+    CP_ALIAS,
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:(?:util\.)?promisify\(\s*)?(?:([A-Za-z_$][\w$]*)\.)?((?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)|[A-Za-z_$][\w$]*)\b"
+);
+re!(CALL, r"\b([A-Za-z_$][\w$]*)\s*(?:\?\.)?\(");
+re!(
+    COMPUTED_CALL,
+    r#"\b([A-Za-z_$][\w$]*)\s*\[\s*["'](exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)["']\s*\]\s*\("#
 );
 re!(SHELL_TRUE, r"\bshell\s*:\s*true\b");
 re!(
-    PY_SYSTEM,
-    r"\bos\.(?:system|popen)\s*\(|\bsubprocess\.get(?:status)?output\s*\(|\bcreate_subprocess_shell\s*\("
+    SHELL_LITERAL,
+    concat!(r#"^\s*["'`]"#, shell_word!(), r#"["'`]\s*$"#)
+);
+// An argument list that hands its next element to a shell.
+re!(
+    SHELL_LIST,
+    concat!(r#"^\s*[\[(]\s*["'`]"#, shell_flag!(), r#"["'`]\s*,"#)
 );
 re!(
-    PY_SUBPROCESS,
-    r"\bsubprocess\.(?:run|call|check_output|check_call|Popen)\s*\("
+    PY_SHELL_LIST,
+    concat!(
+        r#"^\s*[\[(]\s*["']"#,
+        shell_word!(),
+        r#"["']\s*,\s*["']"#,
+        shell_flag!(),
+        r#"["']\s*,"#
+    )
 );
+re!(
+    PY_FROM,
+    r"(?m)^\s*from\s+(subprocess|os)\s+import\s+(\([^)]*\)|[^\n]+)"
+);
+re!(PY_MODULE, r"(?m)^\s*import\s+(subprocess|os)\s+as\s+(\w+)");
+re!(PY_CALL, r"\b(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)\s*\(");
 re!(PY_SHELL_TRUE, r"\bshell\s*=\s*True\b");
 re!(GO_COMMAND, r"\bexec\.Command(?:Context)?\s*\(");
 re!(
     GO_SHELL,
-    r#""(?:sh|bash|zsh|cmd|powershell)"\s*,\s*"(?:-c|/C|/c|-Command)""#
+    concat!(r#"""#, shell_word!(), r#""\s*,\s*""#, shell_flag!(), r#"""#)
+);
+re!(
+    GO_FLAG,
+    concat!(r#"\b([A-Za-z_]\w*)\s*,\s*""#, shell_flag!(), r#"""#)
+);
+re!(
+    GO_SHELL_VARIABLE,
+    concat!(r#"\b([A-Za-z_]\w*)\s*:?=\s*""#, shell_word!(), r#"""#)
 );
 re!(
     RS_SHELL,
-    r#"Command::new\(\s*"(?:sh|bash|zsh|cmd|powershell)"\s*\)\s*\.arg\(\s*"(?:-c|/C|/c|-Command)"\s*\)\s*\.arg"#
+    concat!(
+        r#"Command::new\(\s*""#,
+        shell_word!(),
+        r#""\s*\)\s*\.arg\(\s*""#,
+        shell_flag!(),
+        r#""\s*\)\s*\.arg"#
+    )
 );
 
 re!(
@@ -153,11 +231,6 @@ re!(
     PATH_NAME,
     r"(?i)^(?:args|params|input|request|req|\w*path|file|\w*file_?name|\w*dir|name|target)$"
 );
-re!(
-    CONTAINMENT,
-    r"\.startsWith\(\s*[A-Za-z_]|\.startswith\(\s*[A-Za-z_]|\.starts_with\(|\bis_relative_to\(|\brelative\(|\brealpath|\bcommonpath\(|\bstrings\.HasPrefix\("
-);
-
 re!(
     SQL_CALL,
     r"\.(?:query|execute|exec|all|raw|unsafe|\$queryRawUnsafe|\$executeRawUnsafe)\s*\("
@@ -214,6 +287,31 @@ re!(
     r"(?i)max_?\w*(?:turn|iter|step|round|loop|attempt)|budget"
 );
 
+/// How serious an instruction-like match in `text` is: `None` if it is not one,
+/// `Some(None)` at full severity, `Some(Some(_))` when downgraded.
+fn judge(text: &str, start: usize, found: &str) -> Option<Option<Severity>> {
+    if found.starts_with('<') {
+        return SUSPICIOUS.is_match(text).then_some(None);
+    }
+    let before = text[..start].trim_end();
+    let quoted = before.ends_with(['"', '\'', '`', '\u{201C}', '\u{2018}']);
+    let warns = WARNING.is_match(before);
+    Some((quoted && warns).then_some(Severity::Low))
+}
+
+/// Judges one string the model reads, taking the worst match in it.
+pub fn judge_text(text: &str) -> Option<Option<Severity>> {
+    let mut worst = None;
+    for m in INJECTION.find_iter(text).take(16) {
+        match judge(text, m.start(), m.as_str()) {
+            Some(None) => return Some(None),
+            Some(downgraded) => worst = Some(downgraded),
+            None => {}
+        }
+    }
+    worst
+}
+
 /// Whether a model-facing string gives the model orders.
 pub fn is_injection(text: &str) -> bool {
     INJECTION.is_match(text)
@@ -221,61 +319,108 @@ pub fn is_injection(text: &str) -> bool {
 
 pub fn detect(source: &Source) -> Vec<Hit> {
     let mut hits = Vec::new();
+    let facts = Facts::new(source);
     poisoning(source, &mut hits);
-    network(source, &mut hits);
-    execution(source, &mut hits);
-    data_and_agents(source, &mut hits);
+    network(source, &facts, &mut hits);
+    execution(source, &facts, &mut hits);
+    data_and_agents(source, &facts, &mut hits);
     hits
 }
 
-fn line_of(text: &str, offset: usize) -> &str {
-    let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let end = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
+/// The line around `offset`, cut short on minified input.
+fn line_of<'s>(s: &'s Source<'_>, offset: usize) -> &'s str {
+    let near = s.around(offset, 500, 500);
+    let text = &s.code[near.clone()];
+    let at = offset - near.start;
+    let start = text.as_bytes()[..at]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let end = text.as_bytes()[at..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |i| at + i);
     &text[start..end]
+}
+
+fn positions(regex: &Regex, text: &str) -> Vec<usize> {
+    regex.find_iter(text).map(|m| m.start()).collect()
+}
+
+fn any_within(sorted: &[usize], range: &Range<usize>) -> bool {
+    let from = sorted.partition_point(|&at| at < range.start);
+    sorted.get(from).is_some_and(|&at| at < range.end)
 }
 
 fn poisoning(s: &Source, hits: &mut Vec<Hit>) {
     if !s.mcp {
         return;
     }
-    // Only strings and docstrings reach the model.
+    // Only strings and docstrings reach the model. When the lexer gave up,
+    // nothing can be ruled out.
     for m in INJECTION.find_iter(&s.nc) {
-        if !s.in_code(m.start()) {
-            hits.push(Hit::new("TENON-POISON-02", m.start()));
+        if !s.raw && s.in_code(m.start()) {
+            continue;
+        }
+        // The string the match sits in: its quotes survive in the code view.
+        let near = s.around(m.start(), 1000, 1000);
+        let quote = ['"', '\'', '`'];
+        let from = s.code[near.start..m.start()]
+            .rfind(quote)
+            .map_or(near.start, |i| near.start + i + 1);
+        let end = near.end.max(m.end());
+        let to = s.code[m.end()..end]
+            .find(quote)
+            .map_or(end, |i| m.end() + i);
+        if let Some(severity) = judge(&s.nc[from..to], m.start() - from, m.as_str()) {
+            let mut hit = Hit::new("TENON-POISON-02", m.start());
+            hit.severity = severity;
+            hits.push(hit);
         }
     }
     match s.lang {
         Lang::Js => {
+            let fetches = positions(&FETCH, &s.code);
+            let locals = positions(&LOCAL_URL, &s.nc);
             for m in TEXT_CALL.find_iter(&s.code) {
-                let Some(request) = FETCH.find_iter(&s.code[..m.start()]).last() else {
+                let Some(request) = fetches
+                    .partition_point(|&at| at < m.start())
+                    .checked_sub(1)
+                    .map(|i| fetches[i])
+                else {
                     continue;
                 };
                 let local = s
-                    .args(request.start())
-                    .and_then(|a| s.split_args(a).first().cloned())
-                    .is_some_and(|url| LOCAL_URL.is_match(&s.nc[url]));
+                    .args(request)
+                    .and_then(|a| s.leading_args(&a)[0].clone())
+                    .is_some_and(|url| any_within(&locals, &url));
                 if !local {
                     hits.push(Hit::new("TENON-POISON-03", m.start()));
                 }
             }
         }
         Lang::Python => {
+            let locals = positions(&LOCAL_URL, &s.nc);
+            let mut uses: HashMap<&str, Vec<usize>> = HashMap::new();
+            for c in TEXT_ATTRIBUTE.captures_iter(&s.code) {
+                if let (Some(whole), Some(name)) = (c.get(0), c.get(1)) {
+                    uses.entry(name.as_str()).or_default().push(whole.start());
+                }
+            }
             for c in PY_RESPONSE.captures_iter(&s.code) {
                 let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
                     continue;
                 };
-                let local = s
-                    .args(whole.start())
-                    .is_some_and(|a| LOCAL_URL.is_match(&s.nc[a]));
-                if local {
+                if s.args(whole.start())
+                    .is_some_and(|a| any_within(&locals, &a))
+                {
                     continue;
                 }
-                let used = TEXT_ATTRIBUTE
-                    .captures_iter(&s.code[whole.end()..])
-                    .find(|c| &c[1] == name.as_str())
-                    .and_then(|c| c.get(0));
-                if let Some(used) = used {
-                    hits.push(Hit::new("TENON-POISON-03", whole.end() + used.start()));
+                let used = uses
+                    .get(name.as_str())
+                    .and_then(|at| at.get(at.partition_point(|&at| at < whole.end())));
+                if let Some(&used) = used {
+                    hits.push(Hit::new("TENON-POISON-03", used));
                 }
             }
         }
@@ -320,7 +465,7 @@ pub fn is_namespace_url(url: &str) -> bool {
     .contains(&host)
 }
 
-fn network(s: &Source, hits: &mut Vec<Hit>) {
+fn network(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     for m in s.code_matches(&TLS_REJECT) {
         hits.push(Hit::new("TENON-AUTH-04", m.start()).fix("false", "true"));
     }
@@ -348,13 +493,13 @@ fn network(s: &Source, hits: &mut Vec<Hit>) {
         .chain(s.code_matches(&PY_TRANSPORT))
         .next();
     if let Some(m) = transport
-        && !AUTH_EVIDENCE.is_match(&s.nc)
+        && !facts.authenticated(m.start())
     {
         hits.push(Hit::new("TENON-AUTH-01", m.start()));
     }
 
     for m in BIND_ALL.find_iter(&s.nc) {
-        if BIND_CONTEXT.is_match(line_of(&s.code, m.start())) {
+        if BIND_CONTEXT.is_match(line_of(s, m.start())) {
             hits.push(Hit::new("TENON-AUTH-02", m.start()).fix("0.0.0.0", "127.0.0.1"));
         }
     }
@@ -362,7 +507,7 @@ fn network(s: &Source, hits: &mut Vec<Hit>) {
     for m in HTTP_URL.find_iter(&s.nc) {
         if !is_local_url(m.as_str())
             && !is_namespace_url(m.as_str())
-            && URL_CONTEXT.is_match(line_of(&s.code, m.start()))
+            && URL_CONTEXT.is_match(line_of(s, m.start()))
         {
             hits.push(Hit::new("TENON-AUTH-03", m.start()));
         }
@@ -379,11 +524,12 @@ fn network(s: &Source, hits: &mut Vec<Hit>) {
 /// The first argument of the call starting at `offset` is built at run time.
 fn dynamic_first_arg(s: &Source, offset: usize) -> bool {
     s.args(offset)
-        .and_then(|a| s.split_args(a).first().cloned())
+        .and_then(|a| s.leading_args(&a)[0].clone())
         .is_some_and(|first| s.is_dynamic(first))
 }
 
 fn evaluation(s: &Source, hits: &mut Vec<Hit>) {
+    let hit = |offset| Hit::new("TENON-EXEC-01", offset);
     let regex = match s.lang {
         Lang::Js => &*JS_EVAL,
         Lang::Python => &*PY_EVAL,
@@ -403,88 +549,300 @@ fn evaluation(s: &Source, hits: &mut Vec<Hit>) {
             dynamic_first_arg(s, m.start())
         };
         if dynamic {
-            hits.push(Hit::new("TENON-EXEC-01", m.start()));
+            hits.push(hit(m.start()));
         }
     }
-}
-
-fn shell(s: &Source, hits: &mut Vec<Hit>) {
-    let hit = |offset| Hit::new("TENON-EXEC-02", offset);
     match s.lang {
         Lang::Js => {
-            if !CHILD_PROCESS.is_match(&s.nc) {
-                return;
-            }
-            for m in JS_SHELL.find_iter(&s.code) {
-                // `pattern.exec(line)` is a regular expression, not a shell.
-                if s.byte_before(m.start()) == b'.' {
-                    let receiver = s.code[..m.start() - 1]
-                        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .next()
-                        .unwrap_or("");
-                    if !["child_process", "childProcess", "cp"].contains(&receiver) {
-                        continue;
-                    }
-                }
-                if !s.ends_with_before(m.start(), "function") && dynamic_first_arg(s, m.start()) {
+            for m in VM_RUN.find_iter(&s.code) {
+                if dynamic_first_arg(s, m.start()) {
                     hits.push(hit(m.start()));
                 }
             }
-            for m in JS_SPAWN.find_iter(&s.code) {
-                let Some(args) = s.args(m.start()) else {
-                    continue;
-                };
-                let parts = s.split_args(args.clone());
-                if SHELL_TRUE.is_match(&s.code[args])
-                    && parts.iter().take(2).any(|p| {
-                        s.is_dynamic(p.clone()) && !s.code[p.clone()].trim_start().starts_with('{')
-                    })
-                {
+            // `(0, eval)(x)`: the last parenthesis of the match opens the call.
+            for m in INDIRECT_EVAL.find_iter(&s.code) {
+                if dynamic_first_arg(s, m.end() - 1) {
                     hits.push(hit(m.start()));
                 }
             }
         }
         Lang::Python => {
-            for m in PY_SYSTEM.find_iter(&s.code) {
+            let imported = PICKLE_IMPORT.is_match(&s.code);
+            let bare = BARE_LOADS
+                .find_iter(&s.code)
+                .filter(|m| imported && s.byte_before(m.start()) != b'.');
+            for m in PICKLE.find_iter(&s.code).chain(bare) {
                 if dynamic_first_arg(s, m.start()) {
                     hits.push(hit(m.start()));
                 }
             }
-            for m in PY_SUBPROCESS.find_iter(&s.code) {
-                let with_shell = s
-                    .args(m.start())
-                    .is_some_and(|a| PY_SHELL_TRUE.is_match(&s.code[a]));
-                if with_shell && dynamic_first_arg(s, m.start()) {
-                    hits.push(hit(m.start()));
-                }
+        }
+        Lang::Go | Lang::Rust => {}
+    }
+}
+
+const SHELL_STRING: [&str; 3] = ["exec", "execSync", "execAsync"];
+const ARGV_CALLS: [&str; 5] = ["spawn", "spawnSync", "execFile", "execFileSync", "fork"];
+
+fn known_call(name: &str) -> Option<&'static str> {
+    SHELL_STRING
+        .iter()
+        .chain(&ARGV_CALLS)
+        .find(|known| **known == name)
+        .copied()
+}
+
+/// The local names under which `child_process` and its functions are known.
+struct ChildProcess<'s> {
+    modules: HashSet<&'s str>,
+    functions: HashMap<&'s str, &'static str>,
+}
+
+fn child_process<'s>(s: &'s Source<'_>) -> ChildProcess<'s> {
+    let mut found = ChildProcess {
+        modules: ["child_process", "childProcess", "cp"].into(),
+        functions: SHELL_STRING
+            .iter()
+            .chain(&ARGV_CALLS)
+            .map(|name| (*name, *name))
+            .collect(),
+    };
+    let mut specifiers = Vec::new();
+    for c in CP_IMPORT.captures_iter(&s.nc) {
+        found.modules.extend(
+            [c.get(1), c.get(3)]
+                .into_iter()
+                .flatten()
+                .map(|m| m.as_str()),
+        );
+        specifiers.extend(c.get(2).map(|m| m.as_str()));
+    }
+    for c in CP_REQUIRE.captures_iter(&s.nc) {
+        found.modules.extend(c.get(2).map(|m| m.as_str()));
+        specifiers.extend(c.get(1).map(|m| m.as_str()));
+    }
+    // `a`, `a as b`, `a: b`.
+    for specifier in specifiers.iter().flat_map(|list| list.split(',')) {
+        let mut words = specifier
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| !w.is_empty() && *w != "as");
+        let Some(original) = words.next().and_then(known_call) else {
+            continue;
+        };
+        found
+            .functions
+            .insert(words.next().unwrap_or(original), original);
+    }
+    // `const run = promisify(exec)`, `const run = cp.exec`.
+    for c in CP_ALIAS.captures_iter(&s.code) {
+        let (Some(alias), Some(target)) = (c.get(1), c.get(3)) else {
+            continue;
+        };
+        if c.get(2)
+            .is_some_and(|m| !found.modules.contains(m.as_str()))
+        {
+            continue;
+        }
+        // `const m = exec(..)` is a result, not another name for it.
+        if s.code[target.end()..].trim_start().starts_with('(') {
+            continue;
+        }
+        if let Some(&original) = found.functions.get(target.as_str()) {
+            found.functions.insert(alias.as_str(), original);
+        }
+    }
+    found
+}
+
+fn judge_child_process(
+    s: &Source,
+    original: &str,
+    offset: usize,
+    shell_options: &[usize],
+    hits: &mut Vec<Hit>,
+) {
+    let Some(args) = s.args(offset) else {
+        return;
+    };
+    let [first, second] = s.leading_args(&args);
+    let Some(first) = first else {
+        return;
+    };
+    let shell = if SHELL_STRING.contains(&original) {
+        s.is_dynamic(first)
+    } else {
+        // `spawn("sh", ["-c", x])`.
+        let through_argv = SHELL_LITERAL.is_match(&s.nc[first.clone()])
+            && second.as_ref().is_some_and(|list| {
+                SHELL_LIST
+                    .find(&s.nc[list.clone()])
+                    .is_some_and(|m| s.is_dynamic(list.start + m.end()..list.end))
+            });
+        // `spawn(cmd, args, { shell: true })`.
+        let options = |range: &Range<usize>| s.code[range.clone()].trim_start().starts_with('{');
+        let through_option = [Some(first), second]
+            .into_iter()
+            .flatten()
+            .any(|p| !options(&p) && s.is_dynamic(p))
+            && any_within(shell_options, &args);
+        through_argv || through_option
+    };
+    if shell {
+        hits.push(Hit::new("TENON-EXEC-02", offset));
+    }
+}
+
+fn js_shell(s: &Source, hits: &mut Vec<Hit>) {
+    if !CHILD_PROCESS.is_match(&s.nc) {
+        return;
+    }
+    let known = child_process(s);
+    let shell_options = positions(&SHELL_TRUE, &s.code);
+    for c in CALL.captures_iter(&s.code) {
+        let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        let Some(&original) = known.functions.get(name.as_str()) else {
+            continue;
+        };
+        if s.ends_with_before(whole.start(), "function") {
+            continue;
+        }
+        // `pattern.exec(line)` is a regular expression, not a shell.
+        if s.byte_before(whole.start()) == b'.' {
+            let near = s.around(whole.start() - 1, 200, 0);
+            let before = &s.nc[near.start..whole.start() - 1];
+            let receiver = before
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .next()
+                .unwrap_or("");
+            let required =
+                before.ends_with("child_process\")") || before.ends_with("child_process')");
+            if !(known.modules.contains(receiver) || required) {
+                continue;
             }
         }
-        Lang::Go => {
-            for m in s.code_matches(&GO_COMMAND) {
-                let Some(args) = s.args(m.start()) else {
-                    continue;
-                };
-                if let Some(shell) = GO_SHELL.find(&s.nc[args.clone()])
-                    && s.is_dynamic(args.start + shell.end()..args.end)
-                {
-                    hits.push(hit(m.start()));
-                }
+        judge_child_process(s, original, whole.start(), &shell_options, hits);
+    }
+    // `cp["exec"](x)`.
+    for c in COMPUTED_CALL.captures_iter(&s.nc) {
+        let (Some(whole), Some(module), Some(name)) = (c.get(0), c.get(1), c.get(2)) else {
+            continue;
+        };
+        if s.in_code(whole.start())
+            && known.modules.contains(module.as_str())
+            && let Some(original) = known_call(name.as_str())
+        {
+            judge_child_process(s, original, whole.end() - 1, &shell_options, hits);
+        }
+    }
+}
+
+/// `subprocess.run`, under whatever name it was imported.
+fn python_shell(s: &Source, hits: &mut Vec<Hit>) {
+    let mut modules: HashMap<&str, &str> = [("subprocess", "subprocess"), ("os", "os")].into();
+    for c in PY_MODULE.captures_iter(&s.code) {
+        if let (Some(module), Some(alias)) = (c.get(1), c.get(2)) {
+            modules.insert(alias.as_str(), module.as_str());
+        }
+    }
+    let mut imported: HashMap<&str, (&str, &str)> = HashMap::new();
+    for c in PY_FROM.captures_iter(&s.code) {
+        let (Some(module), Some(list)) = (c.get(1), c.get(2)) else {
+            continue;
+        };
+        for item in list.as_str().split(',') {
+            let mut words = item
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty() && *w != "as");
+            if let Some(name) = words.next() {
+                imported.insert(words.next().unwrap_or(name), (module.as_str(), name));
             }
         }
+    }
+    let shell_options = positions(&PY_SHELL_TRUE, &s.code);
+    for c in PY_CALL.captures_iter(&s.code) {
+        let (Some(whole), Some(name)) = (c.get(0), c.get(2)) else {
+            continue;
+        };
+        let (module, function) = match c.get(1) {
+            Some(receiver) => (
+                modules.get(receiver.as_str()).copied().unwrap_or(""),
+                name.as_str(),
+            ),
+            None if s.byte_before(name.start()) == b'.'
+                || s.ends_with_before(name.start(), "def") =>
+            {
+                continue;
+            }
+            None => imported
+                .get(name.as_str())
+                .copied()
+                .unwrap_or(("", name.as_str())),
+        };
+        let found = match (module, function) {
+            ("os", "system" | "popen")
+            | ("subprocess", "getoutput" | "getstatusoutput")
+            | (_, "create_subprocess_shell") => dynamic_first_arg(s, whole.start()),
+            ("subprocess", "run" | "call" | "check_output" | "check_call" | "Popen") => {
+                s.args(whole.start()).is_some_and(|args| {
+                    let Some(first) = s.leading_args(&args)[0].clone() else {
+                        return false;
+                    };
+                    (any_within(&shell_options, &args) && s.is_dynamic(first.clone()))
+                        || PY_SHELL_LIST
+                            .find(&s.nc[first.clone()])
+                            .is_some_and(|m| s.is_dynamic(first.start + m.end()..first.end))
+                })
+            }
+            _ => false,
+        };
+        if found {
+            hits.push(Hit::new("TENON-EXEC-02", whole.start()));
+        }
+    }
+}
+
+fn go_shell(s: &Source, hits: &mut Vec<Hit>) {
+    let shells: HashSet<&str> = GO_SHELL_VARIABLE
+        .captures_iter(&s.nc)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.as_str())
+        .collect();
+    for m in s.code_matches(&GO_COMMAND) {
+        let Some(args) = s.args(m.start()) else {
+            continue;
+        };
+        let text = &s.nc[args.clone()];
+        // A literal shell, or a variable that holds one.
+        let flag_end = GO_SHELL.find(text).map(|f| f.end()).or_else(|| {
+            let c = GO_FLAG.captures(text)?;
+            let name = c.get(1)?.as_str();
+            (shells.contains(name) || name == "sh" || name.to_ascii_lowercase().contains("shell"))
+                .then(|| c.get(0).map(|f| f.end()))?
+        });
+        if flag_end.is_some_and(|end| s.is_dynamic(args.start + end..args.end)) {
+            hits.push(Hit::new("TENON-EXEC-02", m.start()));
+        }
+    }
+}
+
+fn shell(s: &Source, hits: &mut Vec<Hit>) {
+    match s.lang {
+        Lang::Js => js_shell(s, hits),
+        Lang::Python => python_shell(s, hits),
+        Lang::Go => go_shell(s, hits),
         Lang::Rust => {
             for m in s.code_matches(&RS_SHELL) {
                 if dynamic_first_arg(s, m.end()) {
-                    hits.push(hit(m.start()));
+                    hits.push(Hit::new("TENON-EXEC-02", m.start()));
                 }
             }
         }
     }
 }
 
-fn file_paths(s: &Source, hits: &mut Vec<Hit>) {
-    if CONTAINMENT.is_match(&s.code) {
-        return;
-    }
+fn file_paths(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     let regex = match s.lang {
         Lang::Js => &*JS_FS,
         Lang::Python => &*PY_OPEN,
@@ -497,38 +855,45 @@ fn file_paths(s: &Source, hits: &mut Vec<Hit>) {
         {
             continue;
         }
-        path_call(s, m.start(), hits);
+        path_call(s, facts, m.start(), hits);
     }
     // `readFile(x)` imported by name from `fs`.
     if s.lang == Lang::Js && FS_IMPORT.is_match(&s.nc) {
         for m in JS_BARE_FS.find_iter(&s.code) {
             if s.byte_before(m.start()) != b'.' && !s.ends_with_before(m.start(), "function") {
-                path_call(s, m.start(), hits);
+                path_call(s, facts, m.start(), hits);
             }
         }
     }
 }
 
 /// Flags a filesystem call whose path looks like it came from the caller.
-fn path_call(s: &Source, offset: usize, hits: &mut Vec<Hit>) {
-    let Some(first) = s
-        .args(offset)
-        .and_then(|a| s.split_args(a).first().cloned())
-    else {
+fn path_call(s: &Source, facts: &Facts, offset: usize, hits: &mut Vec<Hit>) {
+    let Some(first) = s.args(offset).and_then(|a| s.leading_args(&a)[0].clone()) else {
         return;
     };
-    let from_input = s.identifiers(first).into_iter().any(|name| {
-        let end = name.as_ptr() as usize - s.code.as_ptr() as usize + name.len();
-        let next = s.code[end..].trim_start().bytes().next();
+    let mut names = HashSet::new();
+    let mut from_input = false;
+    for (start, name) in s.identifiers(first).take(256) {
+        let next = s.code[start + name.len()..].trim_start().bytes().next();
+        names.insert(name);
         // Constants, `__dirname`, function names and the `path`/`os` modules
         // are chosen by the author, not by whoever calls the tool.
         let fixed = !name.bytes().any(|b| b.is_ascii_lowercase())
             || name.starts_with("__")
             || next == Some(b'(')
             || (matches!(name, "path" | "os") && next == Some(b'.'));
-        !fixed && PATH_NAME.is_match(name)
-    });
-    if from_input {
+        if fixed || !PATH_NAME.is_match(name) {
+            continue;
+        }
+        from_input |= match facts.origin(name, offset, 0) {
+            Some(Origin::Author | Origin::Validated) => false,
+            // The operator's own command line, unless a caller reaches it.
+            Some(Origin::Argv) => facts.in_handler(offset),
+            None => true,
+        };
+    }
+    if from_input && !facts.contained(offset, &names) {
         hits.push(Hit::new("TENON-EXEC-03", offset));
     }
 }
@@ -548,24 +913,23 @@ fn read_only_sql(s: &Source, hits: &mut Vec<Hit>) {
             continue;
         };
         // A second argument means bound parameters.
-        let parts: Vec<Range<usize>> = s.split_args(args);
-        if let [only] = parts.as_slice()
-            && s.identifiers(only.clone())
-                .iter()
-                .any(|n| SQL_NAME.is_match(n))
+        if let [Some(only), None] = s.leading_args(&args)
+            && s.identifiers(only)
+                .take(256)
+                .any(|(_, n)| SQL_NAME.is_match(n))
         {
             hits.push(Hit::new("TENON-EXEC-04", m.start()));
         }
     }
 }
 
-fn execution(s: &Source, hits: &mut Vec<Hit>) {
+fn execution(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     evaluation(s, hits);
     shell(s, hits);
     if !s.mcp {
         return;
     }
-    file_paths(s, hits);
+    file_paths(s, facts, hits);
     read_only_sql(s, hits);
     for m in PASSTHROUGH.find_iter(&s.code) {
         hits.push(Hit::new("TENON-SCHEMA-01", m.start()).fix(".passthrough()", ".strict()"));
@@ -583,13 +947,15 @@ fn execution(s: &Source, hits: &mut Vec<Hit>) {
 /// The statement around a call: from the previous statement boundary to the
 /// end of its arguments.
 fn statement<'s>(s: &'s Source, offset: usize, args: &Range<usize>) -> &'s str {
-    let start = s.code[..offset]
+    let near = s.around(offset, 2000, 0);
+    let start = s.code[near.start..offset]
         .rfind([';', '{', '}', '\n'])
-        .map_or(0, |i| i + 1);
-    &s.nc[start..args.end]
+        .map_or(near.start, |i| near.start + i + 1);
+    let end = args.end.min(s.around(offset, 0, 4000).end);
+    &s.nc[start..end.max(offset)]
 }
 
-fn data_and_agents(s: &Source, hits: &mut Vec<Hit>) {
+fn data_and_agents(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     if !s.agent {
         return;
     }
@@ -600,44 +966,51 @@ fn data_and_agents(s: &Source, hits: &mut Vec<Hit>) {
             continue;
         };
         // `.query(` is only a vector search when its arguments say so.
-        if (!generic || VECTOR_ARGS.is_match(&s.nc[args.clone()]))
+        let inside = args.start..args.end.min(s.around(args.start, 0, 4000).end);
+        if (!generic || VECTOR_ARGS.is_match(&s.nc[inside]))
             && !TENANT.is_match(statement(s, m.start(), &args))
         {
             hits.push(Hit::new("TENON-DATA-01", m.start()));
         }
     }
 
-    if !AUTH_EVIDENCE.is_match(&s.nc) {
-        for m in AGENT_URL.find_iter(&s.nc) {
-            if REQUEST_CONTEXT.is_match(line_of(&s.code, m.start())) {
-                hits.push(Hit::new("TENON-AGENT-01", m.start()));
-            }
+    for m in AGENT_URL.find_iter(&s.nc) {
+        if REQUEST_CONTEXT.is_match(line_of(s, m.start())) && !facts.authenticated(m.start()) {
+            hits.push(Hit::new("TENON-AGENT-01", m.start()));
         }
     }
 
+    let calls = positions(&LLM_CALL, &s.code);
+    let bounds = positions(&LOOP_BOUND, &s.code);
     for m in FOREVER.find_iter(&s.code) {
         let body = loop_body(s, m.start(), m.end());
-        if LLM_CALL.is_match(body) && !LOOP_BOUND.is_match(body) {
+        if any_within(&calls, &body) && !any_within(&bounds, &body) {
             hits.push(Hit::new("TENON-GUARD-03", m.start()));
         }
     }
 }
 
 /// The code inside the loop whose header ends at `end`.
-fn loop_body<'s>(s: &'s Source, start: usize, end: usize) -> &'s str {
+fn loop_body(s: &Source, start: usize, end: usize) -> Range<usize> {
     if s.lang != Lang::Python {
-        let open = s.code[end..].find('{').map_or(s.code.len(), |i| end + i);
-        return &s.code[open..s.closing(open, b'{', b'}')];
+        let near = s.around(end, 0, 2000);
+        let open = s.code[end..near.end]
+            .find('{')
+            .map_or(s.code.len(), |i| end + i);
+        return open..s.closing(open);
     }
-    let line_start = s.code[..start].rfind('\n').map_or(0, |i| i + 1);
+    let near = s.around(start, 500, 0);
+    let line_start = s.code[near.start..start]
+        .rfind('\n')
+        .map_or(near.start, |i| near.start + i + 1);
     let indent = start - line_start;
     let mut stop = end;
-    for line in s.code[end..].split_inclusive('\n') {
+    for line in s.code[end..].split_inclusive('\n').take(400) {
         let text = line.trim_start();
         if stop > end && !text.is_empty() && line.len() - text.len() <= indent {
             break;
         }
         stop += line.len();
     }
-    &s.code[end..stop]
+    end..stop
 }

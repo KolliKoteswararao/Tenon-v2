@@ -18,7 +18,7 @@ use tenon_protocol::handshake::{
 };
 use tenon_protocol::lock::{DriftMode, McpLock};
 use tenon_protocol::now_ms;
-use tenon_protocol::receipt::{Decision, Event};
+use tenon_protocol::receipt::{Decision, Event, GENESIS_HASH, seal};
 use tenon_protocol::store::{InMemoryStore, Scope};
 use tenon_protocol::taint::{TaintBarrier, TaintState};
 use tenon_proxy::classify::profile;
@@ -43,6 +43,7 @@ enum Status {
 struct ReceiptRef {
     seq: u64,
     hash: String,
+    signature: String,
 }
 
 /// What crossed the wire at this step.
@@ -130,6 +131,8 @@ struct Run<'a> {
     taint: TaintBarrier,
     session_id: String,
     steps: Vec<Step>,
+    /// Sequence and hash of this request's last receipt. Nothing is stored.
+    head: (u64, String),
 }
 
 impl<'a> Run<'a> {
@@ -148,6 +151,7 @@ impl<'a> Run<'a> {
             taint: TaintBarrier::new(),
             session_id: "none".into(),
             steps: Vec::new(),
+            head: (0, GENESIS_HASH.to_string()),
         })
     }
 
@@ -172,35 +176,35 @@ impl<'a> Run<'a> {
         });
     }
 
-    /// Signs the decision into the worker's receipt chain.
-    async fn receipt(
-        &self,
+    /// Signs the decision into this run's receipt chain, in memory.
+    fn receipt(
+        &mut self,
         wire: &mut Wire,
         tool: Option<&str>,
         decision: Decision,
         request: &[u8],
         detail: &str,
     ) -> Result<(), ApiError> {
-        let receipt = self
-            .state
-            .simulate_log
-            .append(Event {
-                timestamp_ms: now_ms(),
-                session_id: self.session_id.clone(),
-                client_id: CLIENT_ID.into(),
-                tool: tool.map(str::to_string),
-                decision,
-                taint: self.taint.state(),
-                request_sha256: sha256_hex(request),
-                detail: detail.to_string(),
-            })
-            .await
-            .map_err(ApiError::internal)?;
+        let event = Event {
+            timestamp_ms: now_ms(),
+            session_id: self.session_id.clone(),
+            client_id: CLIENT_ID.into(),
+            tool: tool.map(str::to_string),
+            decision,
+            taint: self.taint.state(),
+            request_sha256: sha256_hex(request),
+            detail: detail.to_string(),
+        };
+        let (seq, previous) = self.head.clone();
+        let (receipt, _) =
+            seal(&self.state.keypair, seq + 1, previous, event).map_err(ApiError::internal)?;
+        self.head = (receipt.body.seq, receipt.hash.clone());
         wire.decision = Some(decision);
         wire.detail = Some(detail.to_string());
         wire.receipt = Some(ReceiptRef {
             seq: receipt.body.seq,
             hash: receipt.hash,
+            signature: receipt.signature,
         });
         Ok(())
     }
@@ -293,8 +297,7 @@ impl<'a> Run<'a> {
                     HandshakeError::SchemaDrift(diff) => format!("schema drift: {diff:?}"),
                     other => other.to_string(),
                 };
-                self.receipt(&mut sent, None, Decision::Rst, detail.as_bytes(), &detail)
-                    .await?;
+                self.receipt(&mut sent, None, Decision::Rst, detail.as_bytes(), &detail)?;
                 self.push(
                     "proxy",
                     "shield",
@@ -384,8 +387,7 @@ async fn poisoned_issue(state: &AppState) -> Result<Scenario, ApiError> {
     let (mut sent, payload) = run
         .call(1, "get_issue", json!({"id": "142"}), read.scope)
         .await?;
-    run.receipt(&mut sent, Some("get_issue"), Decision::Allow, &payload, "")
-        .await?;
+    run.receipt(&mut sent, Some("get_issue"), Decision::Allow, &payload, "")?;
     run.push(
         "proxy",
         "server",
@@ -435,8 +437,7 @@ async fn poisoned_issue(state: &AppState) -> Result<Scenario, ApiError> {
         Decision::Block,
         message.to_string().as_bytes(),
         &reason,
-    )
-    .await?;
+    )?;
     refused.payload = Some(message);
     run.push(
         "model",
@@ -474,8 +475,7 @@ async fn rogue_client(state: &AppState) -> Result<Scenario, ApiError> {
         Decision::Rst,
         &payload,
         &missing.to_string(),
-    )
-    .await?;
+    )?;
     run.push(
         "attacker",
         "shield",
@@ -524,8 +524,7 @@ async fn rogue_client(state: &AppState) -> Result<Scenario, ApiError> {
         Decision::Rst,
         syn.body.nonce.as_bytes(),
         &error.to_string(),
-    )
-    .await?;
+    )?;
     reset.frame = frame(&rst)?;
     run.push(
         "shield",
@@ -559,8 +558,7 @@ async fn rogue_client(state: &AppState) -> Result<Scenario, ApiError> {
         Decision::Rst,
         &payload,
         &error.to_string(),
-    )
-    .await?;
+    )?;
     invented.frame = frame(&rst)?;
     run.push(
         "attacker",
@@ -590,8 +588,7 @@ async fn fake_read_only_sql(state: &AppState) -> Result<Scenario, ApiError> {
     let (mut sent, payload) = run
         .call(1, "query", json!({"sql": honest}), Scope::Read)
         .await?;
-    run.receipt(&mut sent, Some("query"), Decision::Allow, &payload, "")
-        .await?;
+    run.receipt(&mut sent, Some("query"), Decision::Allow, &payload, "")?;
     run.push(
         "shield",
         "server",
@@ -614,8 +611,7 @@ async fn fake_read_only_sql(state: &AppState) -> Result<Scenario, ApiError> {
         Decision::Block,
         &payload,
         &violation.to_string(),
-    )
-    .await?;
+    )?;
     run.push(
         "proxy",
         "shield",

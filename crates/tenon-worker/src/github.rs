@@ -18,6 +18,9 @@ pub const MAX_FILES: usize = 150;
 const CONCURRENCY: usize = 8;
 /// The scanner does not read anything larger.
 const MAX_FILE_BYTES: u64 = 1_000_000;
+/// All the files of one scan together.
+const MAX_SCAN_BYTES: u64 = 20 * 1_000_000;
+const MAX_TREE_BYTES: u64 = 32 * 1_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitHubError {
@@ -82,6 +85,10 @@ pub struct Snapshot {
     pub eligible_files: usize,
     pub non_production_files: usize,
     pub oversized: Vec<String>,
+    /// Eligible files that turned out not to be UTF-8 text.
+    pub unreadable: Vec<String>,
+    /// Eligible files left out by the file count or total size limit.
+    pub capped: usize,
     /// GitHub cut its own listing short.
     pub tree_truncated: bool,
 }
@@ -126,6 +133,31 @@ fn tier(path: &str) -> u8 {
         2
     } else {
         3
+    }
+}
+
+enum Download {
+    File(SourceFile),
+    NotText(String),
+    TooLarge(String),
+}
+
+/// The body, or `None` once it passes `limit`: a listing's sizes are not
+/// taken on trust.
+async fn read_capped(mut response: Response, limit: u64) -> Result<Option<Vec<u8>>, GitHubError> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        let Some(chunk) = chunk else {
+            return Ok(Some(body));
+        };
+        if (body.len() + chunk.len()) as u64 > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
     }
 }
 
@@ -240,10 +272,9 @@ impl GitHub {
         );
         url.set_query(Some("recursive=1"));
         let response = self.get(url, "application/vnd.github+json", what).await?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        let body = read_capped(response, MAX_TREE_BYTES)
+            .await?
+            .ok_or_else(|| GitHubError::Network("the tree listing is too large".into()))?;
         serde_json::from_slice(&body)
             .map_err(|e| GitHubError::Network(format!("unreadable tree listing: {e}")))
     }
@@ -256,7 +287,7 @@ impl GitHub {
         target: &RepoRef,
         entry: &Entry,
         what: &str,
-    ) -> Result<Option<SourceFile>, GitHubError> {
+    ) -> Result<Download, GitHubError> {
         let url = if self.token.is_some() {
             Self::url(
                 &self.api,
@@ -282,14 +313,15 @@ impl GitHub {
         let response = self
             .get(url, "application/vnd.github.raw+json", &what)
             .await?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        let path = entry.path.clone();
+        let Some(bytes) = read_capped(response, MAX_FILE_BYTES).await? else {
+            return Ok(Download::TooLarge(path));
+        };
         // Binary files are not reviewed code.
-        Ok(String::from_utf8(bytes.into())
-            .ok()
-            .map(|text| SourceFile::new(entry.path.clone(), text)))
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => Download::File(SourceFile::new(path, text)),
+            Err(_) => Download::NotText(path),
+        })
     }
 
     /// Whether the public directory may name this repository. Without a token
@@ -350,10 +382,19 @@ impl GitHub {
         // Within a tier, files nearer the root first.
         chosen.sort_by_cached_key(|e| (tier(&e.path), e.path.matches('/').count(), e.path.clone()));
         chosen.truncate(MAX_FILES);
+        let mut bytes = 0;
+        chosen.retain(|e| {
+            let fits = bytes + e.size <= MAX_SCAN_BYTES;
+            if fits {
+                bytes += e.size;
+            }
+            fits
+        });
+        let capped = eligible - chosen.len();
 
         let wanted = chosen.len();
         let done = AtomicUsize::new(0);
-        let files: Vec<Option<SourceFile>> = stream::iter(chosen)
+        let downloads: Vec<Download> = stream::iter(chosen)
             .map(|entry: Entry| {
                 let (done, what) = (&done, &what);
                 async move {
@@ -368,8 +409,20 @@ impl GitHub {
             .buffer_unordered(CONCURRENCY)
             .try_collect()
             .await?;
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        for download in downloads {
+            match download {
+                Download::File(file) => files.push(file),
+                Download::NotText(path) => unreadable.push(path),
+                Download::TooLarge(path) => oversized.push(path),
+            }
+        }
+        unreadable.sort();
         Ok(Snapshot {
-            files: files.into_iter().flatten().collect(),
+            files,
+            unreadable,
+            capped,
             total_repo_files: total,
             eligible_files: eligible,
             non_production_files: non_production,

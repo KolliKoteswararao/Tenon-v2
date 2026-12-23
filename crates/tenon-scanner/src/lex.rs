@@ -23,6 +23,9 @@ pub enum Lang {
 pub struct Masked {
     pub code: String,
     pub no_comments: String,
+    /// A comment or string never closed, so nothing was blanked: both views
+    /// are the raw text.
+    pub unterminated: bool,
 }
 
 /// Deeper interpolation nesting than this is treated as plain text, so hostile
@@ -33,6 +36,7 @@ struct Lexer<'a> {
     src: &'a [u8],
     code: Vec<u8>,
     no_comments: Vec<u8>,
+    unterminated: bool,
 }
 
 fn blank(view: &mut [u8], range: Range<usize>) {
@@ -82,7 +86,7 @@ impl Lexer<'_> {
     }
 
     /// End (exclusive) of a `/* */` comment starting at `i`.
-    fn block_comment_end(&self, mut i: usize, nested: bool) -> usize {
+    fn block_comment_end(&mut self, mut i: usize, nested: bool) -> usize {
         let mut depth = 0usize;
         while i < self.src.len() {
             if self.starts(i, b"/*") && (nested || depth == 0) {
@@ -98,6 +102,7 @@ impl Lexer<'_> {
                 i += 1;
             }
         }
+        self.unterminated = true;
         i
     }
 
@@ -141,6 +146,10 @@ impl Lexer<'_> {
     fn js(&mut self, mut i: usize, depth: usize) -> usize {
         let mut braces = 0usize;
         let mut previous = Previous::Start;
+        // For each open parenthesis, whether it holds a control condition,
+        // after whose `)` a `/` starts a regex rather than dividing.
+        let mut parens = Vec::new();
+        let mut control = false;
         while i < self.src.len() {
             let byte = self.src[i];
             if self.starts(i, b"//") {
@@ -187,6 +196,18 @@ impl Lexer<'_> {
             } else if byte == b'`' {
                 i = self.template(i + 1, depth);
                 previous = Previous::Value;
+            } else if byte == b'(' {
+                parens.push(control);
+                control = false;
+                previous = Previous::Punct(byte);
+                i += 1;
+            } else if byte == b')' {
+                previous = if parens.pop() == Some(true) {
+                    Previous::Keyword
+                } else {
+                    Previous::Punct(byte)
+                };
+                i += 1;
             } else if byte == b'{' {
                 braces += 1;
                 previous = Previous::Punct(byte);
@@ -203,7 +224,11 @@ impl Lexer<'_> {
                 while i < self.src.len() && is_word(self.src[i]) {
                     i += 1;
                 }
-                previous = match &self.src[start..i] {
+                let word = &self.src[start..i];
+                // `for await (` is still a control condition.
+                control = matches!(word, b"if" | b"while" | b"for" | b"with")
+                    || (control && word == b"await");
+                previous = match word {
                     b"return" | b"typeof" | b"instanceof" | b"in" | b"of" | b"new" | b"delete"
                     | b"void" | b"throw" | b"case" | b"do" | b"else" | b"yield" | b"await" => {
                         Previous::Keyword
@@ -238,9 +263,8 @@ impl Lexer<'_> {
                 _ => i += 1,
             }
         }
-        let end = self.src.len();
-        self.string(text.min(end)..end);
-        end
+        self.unterminated = true;
+        self.src.len()
     }
 
     /// Lexes Python from `i`. Inside an f-string field, returns at its `}`.
@@ -294,7 +318,8 @@ impl Lexer<'_> {
                 self.string(text..j);
                 return j + delimiter.len();
             } else if delimiter.len() == 1 && self.src[j] == b'\n' {
-                break;
+                // Not a string after all: leave the line readable.
+                return j;
             } else if formatted && (self.starts(j, b"{{") || self.starts(j, b"}}")) {
                 j += 2;
             } else if formatted && self.src[j] == b'{' && depth < MAX_DEPTH {
@@ -305,9 +330,8 @@ impl Lexer<'_> {
                 j += 1;
             }
         }
-        let end = j.min(self.src.len());
-        self.string(text.min(end)..end);
-        end
+        self.unterminated = true;
+        self.src.len()
     }
 
     fn go(&mut self) {
@@ -324,11 +348,16 @@ impl Lexer<'_> {
                 i = end;
             } else if matches!(byte, b'"' | b'\'' | b'`') {
                 let raw = byte == b'`';
-                let end = self
-                    .closing(i + 1, &[byte], !raw, raw)
-                    .unwrap_or_else(|| self.line_end(i));
-                self.string(i + 1..end);
-                i = end + 1;
+                match self.closing(i + 1, &[byte], !raw, raw) {
+                    Some(end) => {
+                        self.string(i + 1..end);
+                        i = end + 1;
+                    }
+                    None => {
+                        self.unterminated |= raw;
+                        i += 1;
+                    }
+                }
             } else {
                 i += 1;
             }
@@ -356,16 +385,16 @@ impl Lexer<'_> {
                 let mut delimiter = vec![b'"'];
                 delimiter.resize(hashes + 1, b'#');
                 let start = i + hashes + 2;
-                let end = self
-                    .closing(start, &delimiter, false, true)
-                    .unwrap_or(self.src.len());
+                let end = self.closing(start, &delimiter, false, true);
+                self.unterminated |= end.is_none();
+                let end = end.unwrap_or(self.src.len());
                 self.string(start.min(end)..end);
                 i = end + delimiter.len();
             } else if byte == b'"' {
-                let end = self
-                    .closing(i + 1, b"\"", true, true)
-                    .unwrap_or(self.src.len());
-                self.string(i + 1..end);
+                let end = self.closing(i + 1, b"\"", true, true);
+                self.unterminated |= end.is_none();
+                let end = end.unwrap_or(self.src.len());
+                self.string((i + 1).min(end)..end);
                 i = end + 1;
             } else if byte == b'\'' {
                 // A char literal, unless it is a lifetime.
@@ -396,6 +425,7 @@ pub fn mask(source: &str, lang: Lang) -> Masked {
         src: source.as_bytes(),
         code: source.as_bytes().to_vec(),
         no_comments: source.as_bytes().to_vec(),
+        unterminated: false,
     };
     match lang {
         Lang::Js => {
@@ -409,8 +439,18 @@ pub fn mask(source: &str, lang: Lang) -> Masked {
     }
     // Blanked ranges start and end at ASCII delimiters, so no character is split.
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    // Fail closed: text the lexer cannot make sense of is scanned as written,
+    // so it can never hide the code after it.
+    if lexer.unterminated {
+        return Masked {
+            code: source.to_string(),
+            no_comments: source.to_string(),
+            unterminated: true,
+        };
+    }
     Masked {
         code: text(lexer.code),
         no_comments: text(lexer.no_comments),
+        unterminated: false,
     }
 }

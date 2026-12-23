@@ -1,5 +1,10 @@
 //! A source file with its masked views, and helpers that read them.
+//!
+//! Everything a rule asks about structure (where a bracket closes, where an
+//! argument ends, whether a range holds a name) is worked out once per file, so
+//! no rule rescans the file for each match and a hostile one stays linear.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use regex::Regex;
@@ -13,18 +18,94 @@ pub struct Source<'a> {
     pub code: String,
     /// Comments and regex literals blanked, strings kept.
     pub nc: String,
+    /// The lexer could not finish, so both views are the raw text.
+    pub raw: bool,
     pub mcp: bool,
     pub agent: bool,
+    /// Offset of each opening bracket to its closing one.
+    partners: HashMap<usize, usize>,
+    /// Offset of each opening bracket to its first two top-level commas.
+    commas: HashMap<usize, [Option<usize>; 2]>,
+    /// Names used in code, in order, without literals and string prefixes.
+    names: Vec<Range<usize>>,
+}
+
+/// Brackets and their top-level commas, in one pass.
+type Brackets = (HashMap<usize, usize>, HashMap<usize, [Option<usize>; 2]>);
+
+fn brackets(code: &str) -> Brackets {
+    let mut partners = HashMap::new();
+    let mut commas: HashMap<usize, [Option<usize>; 2]> = HashMap::new();
+    let mut open: Vec<(u8, usize)> = Vec::new();
+    for (i, &byte) in code.as_bytes().iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => open.push((byte, i)),
+            b')' | b']' | b'}' => {
+                let wanted = match byte {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                // A stray closer is ignored rather than unbalancing the rest.
+                if open.last().is_some_and(|(left, _)| *left == wanted)
+                    && let Some((_, at)) = open.pop()
+                {
+                    partners.insert(at, i);
+                }
+            }
+            b',' => {
+                if let Some((_, at)) = open.last() {
+                    let found = commas.entry(*at).or_default();
+                    if let Some(slot) = found.iter_mut().find(|slot| slot.is_none()) {
+                        *slot = Some(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (partners, commas)
+}
+
+fn names(code: &str) -> Vec<Range<usize>> {
+    let bytes = code.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && word(bytes[i]) {
+            i += 1;
+        }
+        let name = &code[start..i];
+        let prefix = matches!(bytes.get(i), Some(b'"' | b'\''));
+        let literal = matches!(name, "true" | "false" | "null" | "None" | "True" | "False")
+            || name.starts_with(|c: char| c.is_ascii_digit());
+        // A lone `$` is the start of a template field, not a name.
+        if !prefix && !literal && name != "$" {
+            found.push(start..i);
+        }
+    }
+    found
 }
 
 impl<'a> Source<'a> {
     pub fn new(path: &'a str, lang: Lang, raw: &str) -> Self {
         let masked = mask(raw, lang);
+        let (partners, commas) = brackets(&masked.code);
         Self {
             path,
             lang,
             mcp: context::is_mcp(&masked.no_comments),
             agent: context::is_agent(&masked.no_comments),
+            raw: masked.unterminated,
+            names: names(&masked.code),
+            partners,
+            commas,
             code: masked.code,
             nc: masked.no_comments,
         }
@@ -45,76 +126,46 @@ impl<'a> Source<'a> {
     /// The range between the parenthesis at or after `from` and its partner.
     pub fn args(&self, from: usize) -> Option<Range<usize>> {
         let open = from + self.code[from..].find('(')?;
-        Some(open + 1..self.closing(open, b'(', b')'))
+        Some(open + 1..self.closing(open))
     }
 
     /// Offset of the bracket closing the one at `open`, or the end of file.
-    pub fn closing(&self, open: usize, left: u8, right: u8) -> usize {
-        let mut depth = 0usize;
-        for (i, &b) in self.code.as_bytes().iter().enumerate().skip(open) {
-            if b == left {
-                depth += 1;
-            } else if b == right {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i;
-                }
-            }
-        }
-        self.code.len()
+    pub fn closing(&self, open: usize) -> usize {
+        self.partners.get(&open).copied().unwrap_or(self.code.len())
     }
 
-    /// Splits an argument list at its top-level commas.
-    pub fn split_args(&self, args: Range<usize>) -> Vec<Range<usize>> {
-        let mut parts = Vec::new();
-        let (mut depth, mut start) = (0i32, args.start);
-        for i in args.clone() {
-            match self.code.as_bytes()[i] {
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    parts.push(start..i);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        if !self.nc[start..args.end].trim().is_empty() {
-            parts.push(start..args.end);
-        }
-        parts
+    /// The first two arguments of the call whose arguments are `args`.
+    pub fn leading_args(&self, args: &Range<usize>) -> [Option<Range<usize>>; 2] {
+        let [first, second] = args
+            .start
+            .checked_sub(1)
+            .and_then(|open| self.commas.get(&open))
+            .copied()
+            .unwrap_or_default();
+        let end = |comma: Option<usize>| comma.unwrap_or(args.end);
+        let one = args.start..end(first);
+        [
+            (first.is_some() || self.has_text(&one)).then_some(one),
+            first.map(|comma| comma + 1..end(second)),
+        ]
     }
 
-    /// Identifiers in a range of code, ignoring literals and string prefixes.
-    pub fn identifiers(&self, range: Range<usize>) -> Vec<&str> {
-        let bytes = self.code.as_bytes();
-        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-        let mut found = Vec::new();
-        let mut i = range.start;
-        while i < range.end {
-            if !word(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < range.end && word(bytes[i]) {
-                i += 1;
-            }
-            let name = &self.code[start..i];
-            let prefix = matches!(bytes.get(i), Some(b'"' | b'\''));
-            let literal = matches!(name, "true" | "false" | "null" | "None" | "True" | "False")
-                || name.starts_with(|c: char| c.is_ascii_digit());
-            // A lone `$` is the start of a template field, not a name.
-            if !prefix && !literal && name != "$" {
-                found.push(name);
-            }
-        }
-        found
+    fn has_text(&self, range: &Range<usize>) -> bool {
+        !self.nc[range.clone()].trim_start().is_empty()
+    }
+
+    /// The names used inside a range, in order.
+    pub fn identifiers(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &str)> {
+        let from = self.names.partition_point(|n| n.start < range.start);
+        self.names[from..]
+            .iter()
+            .take_while(move |n| n.start < range.end)
+            .map(|n| (n.start, &self.code[n.clone()]))
     }
 
     /// Whether a value is assembled at run time.
     pub fn is_dynamic(&self, range: Range<usize>) -> bool {
-        !self.identifiers(range).is_empty()
+        self.identifiers(range).next().is_some()
     }
 
     /// The character before `offset`, used to tell `eval(` from `x.eval(`.
@@ -124,5 +175,18 @@ impl<'a> Source<'a> {
 
     pub fn ends_with_before(&self, offset: usize, word: &str) -> bool {
         self.code[..offset].trim_end().ends_with(word)
+    }
+
+    /// Up to `limit` bytes either side of `offset`, on character boundaries.
+    pub fn around(&self, offset: usize, before: usize, after: usize) -> Range<usize> {
+        let mut start = offset.saturating_sub(before);
+        let mut end = offset.saturating_add(after).min(self.nc.len());
+        while !(self.nc.is_char_boundary(start) && self.code.is_char_boundary(start)) {
+            start -= 1;
+        }
+        while !(self.nc.is_char_boundary(end) && self.code.is_char_boundary(end)) {
+            end += 1;
+        }
+        start..end
     }
 }

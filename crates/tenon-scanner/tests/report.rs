@@ -12,7 +12,8 @@ fn fixture(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn deductions_are_capped_at_20_per_rule() {
-    let source: String = (0..30).map(|i| format!("eval(x{i});\n")).collect();
+    // A high rule: critical ones cap the grade on their own.
+    let source = "new https.Agent({ rejectUnauthorized: false });\n".repeat(30);
     let report = scan(&[("src/a.ts", &source)]);
     assert_eq!(report.findings.len(), 30);
     assert_eq!(report.score, 80);

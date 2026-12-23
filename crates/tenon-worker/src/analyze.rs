@@ -2,14 +2,19 @@
 //! itself, so finding line numbers match what the user pasted. Nothing is
 //! stored or logged.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use tenon_protocol::now_ms;
 use tenon_proxy::config::wrap_json;
 use tenon_scanner::{SourceFile, scan_files};
 
-use crate::api::{ApiError, json_response};
+use crate::api::{ApiError, AppState, json_response};
+use crate::scan::rfc3339;
 
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
@@ -72,6 +77,8 @@ fn audit(body: &[u8]) -> Result<Value, ApiError> {
         "owasp_matrix": report.matrix,
         "graph": report.graph,
         "warnings": report.warnings,
+        "partial": report.partial,
+        "scanned_at": rfc3339(now_ms()),
         "wrapped_servers": names,
         "wrapped_mcp_json": wrapped + "\n",
         "tenon_toml": report.policy_toml,
@@ -79,8 +86,12 @@ fn audit(body: &[u8]) -> Result<Value, ApiError> {
     }))
 }
 
-pub(crate) async fn config(body: Bytes) -> Response {
-    match audit(&body) {
+pub(crate) async fn config(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let audited = match state.scan_slot().await {
+        Ok(_slot) => audit(&body),
+        Err(error) => Err(error),
+    };
+    match audited {
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(error) => {
             eprintln!("tenon-worker: analyze config refused: {}", error.code);

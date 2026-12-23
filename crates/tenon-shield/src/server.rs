@@ -36,6 +36,34 @@ use crate::sql::{check_read_only, may_be_sql};
 use crate::upstream::{MCP_SESSION, MCP_VERSION, Upstream};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
+/// Rejections of unproven callers that are signed and recorded: a burst, then
+/// this many a minute.
+const REFUSALS_PER_MINUTE: u64 = 30;
+
+/// A token bucket shared by every unproven caller, so the receipt database
+/// cannot be grown by sending rubbish, from one address or from many.
+struct Refusals {
+    tokens: u64,
+    refilled_ms: u64,
+    unrecorded: u64,
+}
+
+impl Refusals {
+    fn take(&mut self, now_ms: u64) -> Option<u64> {
+        let step = 60_000 / REFUSALS_PER_MINUTE;
+        let earned = now_ms.saturating_sub(self.refilled_ms) / step;
+        if earned > 0 {
+            self.tokens = (self.tokens + earned).min(REFUSALS_PER_MINUTE);
+            self.refilled_ms = now_ms;
+        }
+        if self.tokens == 0 {
+            self.unrecorded += 1;
+            return None;
+        }
+        self.tokens -= 1;
+        Some(std::mem::take(&mut self.unrecorded))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShieldError {
@@ -78,6 +106,7 @@ pub struct Shield {
     pending: Mutex<HashMap<String, (u64, Catalog)>>,
     sessions: Mutex<HashMap<String, Arc<Live>>>,
     port: Mutex<u16>,
+    refusals: Mutex<Refusals>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -252,6 +281,11 @@ impl Shield {
             pending: Mutex::default(),
             sessions: Mutex::default(),
             port: Mutex::new(0),
+            refusals: Mutex::new(Refusals {
+                tokens: REFUSALS_PER_MINUTE,
+                refilled_ms: now_ms(),
+                unrecorded: 0,
+            }),
         }))
     }
 
@@ -345,22 +379,64 @@ impl Shield {
         in_reply_to: Option<String>,
         payload: &[u8],
     ) -> Response {
+        self.reset(error, session_id, in_reply_to, payload, &error.to_string())
+            .await
+    }
+
+    /// [`Self::reject`] for a caller that has proven nothing. Past the limit
+    /// nothing is written and the status is 429. The signed `RST` still goes
+    /// out, so a flood cannot stop an honest proxy from starting over.
+    async fn refuse_unproven(
+        &self,
+        error: &HandshakeError,
+        session_id: Option<String>,
+        in_reply_to: Option<String>,
+        payload: &[u8],
+    ) -> Response {
+        let unrecorded = locked(&self.refusals).take(now_ms());
+        let Some(unrecorded) = unrecorded else {
+            return self.signed_rst(
+                StatusCode::TOO_MANY_REQUESTS,
+                error,
+                session_id,
+                in_reply_to,
+            );
+        };
+        let mut detail = error.to_string();
+        if unrecorded > 0 {
+            detail.push_str(&format!(" ({unrecorded} earlier rejections not recorded)"));
+        }
+        self.reset(error, session_id, in_reply_to, payload, &detail)
+            .await
+    }
+
+    async fn reset(
+        &self,
+        error: &HandshakeError,
+        session_id: Option<String>,
+        in_reply_to: Option<String>,
+        payload: &[u8],
+        detail: &str,
+    ) -> Response {
         let session = session_id.clone().unwrap_or_default();
-        self.record(
-            &session,
-            "",
-            None,
-            Decision::Rst,
-            payload,
-            &error.to_string(),
-        )
-        .await;
+        self.record(&session, "", None, Decision::Rst, payload, detail)
+            .await;
+        self.signed_rst(StatusCode::UNAUTHORIZED, error, session_id, in_reply_to)
+    }
+
+    fn signed_rst(
+        &self,
+        status: StatusCode,
+        error: &HandshakeError,
+        session_id: Option<String>,
+        in_reply_to: Option<String>,
+    ) -> Response {
         match error.to_rst(session_id, in_reply_to, self.gate.keypair(), now_ms()) {
             Ok(rst) => json_response(
-                StatusCode::UNAUTHORIZED,
+                status,
                 serde_json::to_string(&Frame::Rst(rst)).unwrap_or_default(),
             ),
-            Err(_) => StatusCode::UNAUTHORIZED.into_response(),
+            Err(_) => status.into_response(),
         }
     }
 
@@ -392,7 +468,7 @@ impl Shield {
         let nonce = Some(syn.body.nonce.clone());
         // Strangers must not cause any upstream traffic.
         if let Err(error) = self.gate.authenticate_syn(&syn, now) {
-            return self.reject(&error, None, nonce, b"").await;
+            return self.refuse_unproven(&error, None, nonce, b"").await;
         }
         let catalog = match self.catalog().await {
             Ok(catalog) => catalog,
@@ -426,7 +502,7 @@ impl Shield {
             Ok(session) => session,
             Err(error) => {
                 let id = Some(ack.body.session_id.clone());
-                return self.reject(&error, id, None, body).await;
+                return self.refuse_unproven(&error, id, None, body).await;
             }
         };
         let Some((_, catalog)) = locked(&self.pending).remove(&session.session_id) else {
@@ -509,7 +585,7 @@ impl Shield {
         let session_id = get(H_SESSION_ID);
         let Ok(proof) = RequestProof::from_headers(get, body) else {
             let error = HandshakeError::Mismatch("request carries no handshake proof");
-            return Err(self.reject(&error, session_id, None, body).await);
+            return Err(self.refuse_unproven(&error, session_id, None, body).await);
         };
         let message = if method == Method::POST {
             // Batches would smuggle calls past the per-call checks.
@@ -523,7 +599,7 @@ impl Shield {
         let live = locked(&self.sessions).get(&proof.body.session_id).cloned();
         let Some(live) = live else {
             let error = HandshakeError::Store(StoreError::SessionUnknown);
-            return Err(self.reject(&error, session_id, None, body).await);
+            return Err(self.refuse_unproven(&error, session_id, None, body).await);
         };
         let call = rpc::method(&message) == Some("tools/call");
         let tool = call.then(|| {
@@ -566,7 +642,9 @@ impl Shield {
                     rpc::error(&id, rpc::BLOCKED, format!("tenon shield: {error}")).to_string(),
                 ));
             }
-            Err(error) => return Err(self.reject(&error, session_id, None, body).await),
+            Err(error) => {
+                return Err(self.refuse_unproven(&error, session_id, None, body).await);
+            }
         };
         let exclusive = profile.scope != Scope::Read || profile.untrusted;
         // A notification or an answer to the server never waits its turn: the

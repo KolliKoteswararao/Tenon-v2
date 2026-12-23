@@ -49,12 +49,13 @@ impl Cache {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The stored JSON, exactly as it was first served.
-    pub fn get(&self, owner: &str, repo: &str) -> rusqlite::Result<Option<String>> {
+    /// The stored JSON, exactly as it was first served. A repository not
+    /// confirmed public is returned only to the operator.
+    pub fn get(&self, owner: &str, repo: &str, operator: bool) -> rusqlite::Result<Option<String>> {
         self.db()
             .query_row(
-                "SELECT payload FROM scans WHERE key = ?1",
-                [key(owner, repo)],
+                "SELECT payload FROM scans WHERE key = ?1 AND (public = 1 OR ?2)",
+                params![key(owner, repo), operator],
                 |r| r.get(0),
             )
             .optional()

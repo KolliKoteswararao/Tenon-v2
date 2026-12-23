@@ -7,7 +7,7 @@ use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::{KeyRing, PublicKey};
 use tenon_protocol::receipt::verify_chain;
 use tenon_worker::github::GitHub;
-use tenon_worker::{AppState, DEFAULT_ORIGINS, Settings, app};
+use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app};
 
 const ORIGIN: &str = "http://127.0.0.1:3000";
 const AGENT_CONFIG: &str = include_str!("../../../tests/fixtures/agent-config/.mcp.json");
@@ -28,6 +28,9 @@ async fn worker_with(mock: Repo, tokens: &[&str]) -> Worker {
         ingest_tokens: tokens.iter().map(|t| t.to_string()).collect(),
         origins: DEFAULT_ORIGINS.map(String::from).to_vec(),
         allowed_hosts: vec!["Tenon-Worker.fly.dev".to_string()],
+        operator_token: None,
+        public_bind: false,
+        limits: Limits::default(),
     })
     .unwrap();
     Worker {
@@ -388,14 +391,24 @@ async fn all_four_attacks_are_stopped_with_signed_receipts() {
             .contains("DELETE inside a query modifies data")
     );
 
+    // Simulations are signed but never written down: each request is its own
+    // chain, and nothing grows on disk however often it is called.
     let key = PublicKey::from_hex(body["public_key"].as_str().unwrap()).unwrap();
-    let chain = verify_chain(
-        &worker.data.path().join("simulate.db"),
-        &KeyRing::new(key),
-        None,
-    )
-    .unwrap();
-    assert!(chain.len() >= 4);
+    for scenario in scenarios {
+        let mut seqs = Vec::new();
+        for step in scenario["steps"].as_array().unwrap() {
+            let receipt = &step["wire"]["receipt"];
+            if let Some(hash) = receipt["hash"].as_str() {
+                let message = format!("tenon/v1/receipt\0{hash}");
+                key.verify_bytes(message.as_bytes(), receipt["signature"].as_str().unwrap())
+                    .unwrap();
+                seqs.push(receipt["seq"].as_u64().unwrap());
+            }
+        }
+        assert!(!seqs.is_empty());
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    }
+    assert!(!worker.data.path().join("simulate.db").exists());
 }
 
 #[tokio::test]
@@ -515,6 +528,9 @@ async fn start(github_base: &str, token: Option<&str>, cache: &std::path::Path) 
         ingest_tokens: Vec::new(),
         origins: DEFAULT_ORIGINS.map(String::from).to_vec(),
         allowed_hosts: Vec::new(),
+        operator_token: Some("operator".into()),
+        public_bind: false,
+        limits: Limits::default(),
     })
     .unwrap();
     Worker {
@@ -593,9 +609,17 @@ async fn a_repository_not_confirmed_public_is_never_listed() {
         !listed(&body).contains(&"octo/secret".to_string()),
         "{body}"
     );
-    // The local dossier and badge still work.
+    // Only the operator may read it back.
     let (status, _) = worker.get("/v1/scans/octo/secret").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let response = worker
+        .client
+        .get(format!("{}/v1/scans/octo/secret", worker.base))
+        .bearer_auth("operator")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

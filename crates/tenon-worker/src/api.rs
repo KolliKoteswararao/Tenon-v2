@@ -1,22 +1,26 @@
 //! Router, shared state, the loopback guard and the one error shape.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
+use tenon_protocol::canonical::sha256_hex;
+use tenon_protocol::crypto::Keypair;
 use tenon_protocol::receipt::ReceiptLog;
 use tenon_proxy::keys;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::Cache;
 use crate::github::{GitHub, GitHubError};
 use crate::ingest::IngestToken;
+use crate::limit::{Limits, RateLimiter};
 use crate::{analyze, attest, directory, ingest, scan, simulate};
 
 /// Where the web app runs in development.
@@ -34,6 +38,27 @@ pub struct Settings {
     pub origins: Vec<String>,
     /// `Host` names served besides loopback ones, for a deployed worker.
     pub allowed_hosts: Vec<String>,
+    /// Lets the caller read private results and, on a public worker, scan.
+    pub operator_token: Option<String>,
+    /// The worker listens beyond this machine.
+    pub public_bind: bool,
+    pub limits: Limits,
+}
+
+/// A worker reachable from the network must not lend its GitHub token to
+/// whoever connects.
+pub fn check_exposure(
+    address: SocketAddr,
+    has_github_token: bool,
+    has_operator_token: bool,
+) -> Result<(), String> {
+    if !address.ip().is_loopback() && has_github_token && !has_operator_token {
+        return Err(format!(
+            "refusing to listen on {address} with GITHUB_TOKEN set and no TENON_OPERATOR_TOKEN: \
+             anyone who can reach it could scan whatever that token can read"
+        ));
+    }
+    Ok(())
 }
 
 pub struct AppState {
@@ -45,10 +70,16 @@ pub struct AppState {
     pub(crate) ingest_tokens: Vec<IngestToken>,
     origins: Vec<String>,
     allowed_hosts: Vec<String>,
-    /// Ingested and simulated receipts are separate chains, each with its own
-    /// single writer.
+    /// SHA-256 of the operator token.
+    operator: Option<String>,
+    public_bind: bool,
+    pub(crate) limits: Limits,
+    scans: Arc<Semaphore>,
+    rates: RateLimiter,
+    /// Ingested receipts are one chain with a single writer. Simulated ones
+    /// are signed with the same key and never stored.
     pub(crate) ingest_log: ReceiptLog,
-    pub(crate) simulate_log: ReceiptLog,
+    pub(crate) keypair: Keypair,
     pub(crate) public_key: String,
     pub(crate) kid: String,
 }
@@ -63,15 +94,19 @@ impl AppState {
         std::fs::create_dir_all(&settings.data_dir)
             .map_err(|e| format!("{}: {e}", settings.data_dir.display()))?;
         let key_path = settings.data_dir.join("worker.key");
-        let open = |name: &str| {
-            let keypair = keys::load_or_create(&key_path)?;
-            let public = (keypair.public_key().to_hex(), keypair.kid().to_string());
-            let log = ReceiptLog::open(&settings.data_dir.join(name), keypair)
-                .map_err(|e| format!("{name}: {e}"))?;
-            Ok::<_, String>((log, public))
-        };
-        let (ingest_log, _) = open("ingest.db")?;
-        let (simulate_log, (public_key, kid)) = open("simulate.db")?;
+        let keypair = keys::load_or_create(&key_path)?;
+        let public_key = keypair.public_key().to_hex();
+        let kid = keypair.kid().to_string();
+        let ingest_log = ReceiptLog::open(
+            &settings.data_dir.join("ingest.db"),
+            keys::load_or_create(&key_path)?,
+        )
+        .map_err(|e| format!("ingest.db: {e}"))?;
+        let operator = settings
+            .operator_token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .map(|token| sha256_hex(token.as_bytes()));
         Ok(Arc::new(Self {
             github: settings.github,
             cache: Cache::open(&settings.cache_path)?,
@@ -80,11 +115,67 @@ impl AppState {
             ingest_tokens,
             origins: settings.origins,
             allowed_hosts: settings.allowed_hosts,
+            operator,
+            public_bind: settings.public_bind,
+            scans: Arc::new(Semaphore::new(settings.limits.concurrent_scans)),
+            rates: RateLimiter::new(settings.limits.requests_per_minute),
+            limits: settings.limits,
             ingest_log,
-            simulate_log,
+            keypair,
             public_key,
             kid,
         }))
+    }
+}
+
+/// Equality that takes the same time wherever the two differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(
+            a.bytes()
+                .zip(b.bytes())
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y)),
+        ) == 0
+}
+
+impl AppState {
+    /// Whether the request carries the operator token. Only hashes are
+    /// compared, so neither content nor length of the token leaks by timing.
+    pub(crate) fn is_operator(&self, headers: &HeaderMap) -> bool {
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|token| sha256_hex(token.trim().as_bytes()));
+        match (&self.operator, presented) {
+            (Some(known), Some(presented)) => same(known, &presented),
+            _ => false,
+        }
+    }
+
+    /// On a public worker holding a GitHub token, only the operator may spend it.
+    pub(crate) fn may_scan(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        if self.public_bind && self.github.has_token() && !self.is_operator(headers) {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "operator_required",
+                "send `Authorization: Bearer <TENON_OPERATOR_TOKEN>` to scan on this worker",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A place among the scans allowed to run at once.
+    pub(crate) async fn scan_slot(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        let waiting = Arc::clone(&self.scans).acquire_owned();
+        match tokio::time::timeout(self.limits.queue_wait, waiting).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scan_busy",
+                "too many scans are running: try again shortly",
+            )),
+        }
     }
 }
 
@@ -112,11 +203,12 @@ impl ApiError {
     }
 
     pub fn internal(error: impl std::fmt::Display) -> Self {
+        // The detail is for the operator: it can name files and hosts.
         eprintln!("tenon-worker: internal error: {error}");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            error.to_string(),
+            "internal error: see the worker log",
         )
     }
 
@@ -132,10 +224,17 @@ impl ApiError {
 
 impl From<GitHubError> for ApiError {
     fn from(error: GitHubError) -> Self {
+        let message = match &error {
+            GitHubError::Network(detail) => {
+                eprintln!("tenon-worker: GitHub unreachable: {detail}");
+                "could not reach GitHub: see the worker log".to_string()
+            }
+            _ => error.to_string(),
+        };
         Self {
             status: StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_GATEWAY),
             code: error.code(),
-            message: error.to_string(),
+            message,
             reset_epoch_s: error.reset_epoch_s(),
         }
     }
@@ -215,6 +314,20 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
             HeaderValue::from_static("content-type, authorization"),
         );
         preflight
+    } else if request.method() == Method::POST
+        && !state.rates.allow(
+            request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|peer| peer.0.ip()),
+        )
+    {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests: try again in a minute",
+        )
+        .into_response()
     } else {
         next.run(request).await
     };

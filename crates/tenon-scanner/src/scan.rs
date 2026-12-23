@@ -1,6 +1,6 @@
 //! Scan pipeline: choose files, run rules, assemble the report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -11,7 +11,7 @@ use tenon_protocol::lock::{McpLock, ServerPin, ToolsStatus};
 use tenon_protocol::sanitize::strip_hidden;
 
 use crate::detect::{self, Hit};
-use crate::finding::{Finding, HumanSummary};
+use crate::finding::{Finding, HumanSummary, Severity};
 use crate::graph::{self, Actor, Graph, NodeKind};
 use crate::owasp::{self, Matrix};
 use crate::source::Source;
@@ -59,6 +59,8 @@ pub struct ScanReport {
     pub lock: Option<McpLock>,
     pub lock_hash: Option<String>,
     pub policy_toml: String,
+    /// Some eligible file was not scanned, so the grade does not cover it all.
+    pub partial: bool,
     pub files_scanned: usize,
     pub files_skipped_non_production: usize,
     pub warnings: Vec<String>,
@@ -73,6 +75,8 @@ impl ScanReport {
 /// Files larger than this are generated or vendored, not reviewed code.
 const MAX_FILE_BYTES: usize = 1_000_000;
 const MAX_SNIPPET_CHARS: usize = 200;
+/// Stands for a file that could not be read as text.
+const NOT_UTF8: &str = "\0tenon:not-utf8";
 /// One rule can cost a repository at most this many points.
 const MAX_DEDUCTION_PER_RULE: u32 = 20;
 
@@ -114,31 +118,53 @@ impl<'a> Lines<'a> {
 /// credential, because a patch cannot be redacted and still apply.
 fn patch(path: &str, number: usize, line: &str, from: &str, to: &str) -> Option<String> {
     let fixed = line.replacen(from, to, 1);
-    (fixed != line && secrets::redact(line) == line).then(|| {
+    (fixed != line && secrets::redact_snippet(line) == line).then(|| {
         format!("--- a/{path}\n+++ b/{path}\n@@ -{number},1 +{number},1 @@\n-{line}\n+{fixed}\n")
     })
 }
 
-fn finding(path: &str, lines: &Lines, hit: &Hit) -> Option<Finding> {
+/// Longer lines are minified: no patch is offered, and the snippet is taken
+/// around the match.
+const MAX_PATCH_LINE: usize = 2000;
+
+/// Each line is redacted once, however many findings it holds.
+#[derive(Default)]
+struct Redacted(HashMap<usize, String>);
+
+fn finding(path: &str, lines: &Lines, hit: &Hit, redacted: &mut Redacted) -> Option<Finding> {
     let rule = rules::rule(hit.rule)?;
     let number = lines.line(hit.offset);
     let line = lines.text(number);
     let diff = hit
         .fix
         .as_ref()
+        .filter(|_| line.len() <= MAX_PATCH_LINE)
         .and_then(|(from, to)| patch(path, number, line, from, to));
+    // The whole line is redacted before any of it is cut away, so a cut can
+    // never leave part of a credential unrecognised.
+    let clean = redacted
+        .0
+        .entry(number)
+        .or_insert_with(|| secrets::redact_snippet(line.trim()));
+    let mut from = if line.len() <= MAX_PATCH_LINE {
+        0
+    } else {
+        (hit.offset - lines.starts[number - 1])
+            .saturating_sub(MAX_SNIPPET_CHARS / 2)
+            .min(clean.len().saturating_sub(MAX_SNIPPET_CHARS))
+    };
+    while !clean.is_char_boundary(from) {
+        from -= 1;
+    }
     Some(Finding {
         rule_id: rule.id,
-        severity: rule.severity,
+        severity: hit.severity.unwrap_or(rule.severity),
         owasp_ids: rule.owasp.to_vec(),
         title: rule.title,
         file: path.to_string(),
         line: number,
         column: lines.column(hit.offset),
-        snippet: secrets::redact(line.trim())
-            .chars()
-            .take(MAX_SNIPPET_CHARS)
-            .collect(),
+        snippet: clean[from..].chars().take(MAX_SNIPPET_CHARS).collect(),
         human_summary: HumanSummary {
             what_happened: rule.what.to_string(),
             at_stake: rule.stake.to_string(),
@@ -243,17 +269,37 @@ fn scan_file(file: &SourceFile, out: &mut Collected) {
             .into_iter()
             .map(|at| Hit::new("TENON-SECRET-01", at)),
     );
+    let mut assigned = secrets::assignments(&visible);
+    if paths::is_unquoted_config(path) {
+        assigned.extend(secrets::unquoted_assignments(&visible));
+    }
     hits.extend(
-        secrets::assignments(&visible)
+        assigned
             .into_iter()
             .map(|range| Hit::new("TENON-SECRET-02", range.start)),
     );
     out.urls
         .extend(URL.find_iter(&visible).map(|m| m.as_str().to_string()));
 
-    let mut found: Vec<Finding> = hits
-        .iter()
-        .filter_map(|hit| finding(path, &lines, hit))
+    // One finding per rule and line, the most serious and then the first. Done
+    // before building them, so a line full of matches costs one.
+    let mut first: BTreeMap<(&str, usize), (Severity, usize, &Hit)> = BTreeMap::new();
+    for hit in &hits {
+        let Some(rule) = rules::rule(hit.rule) else {
+            continue;
+        };
+        let rank = (hit.severity.unwrap_or(rule.severity), hit.offset);
+        let kept = first
+            .entry((hit.rule, lines.line(hit.offset)))
+            .or_insert((rank.0, rank.1, hit));
+        if rank < (kept.0, kept.1) {
+            *kept = (rank.0, rank.1, hit);
+        }
+    }
+    let mut redacted = Redacted::default();
+    let mut found: Vec<Finding> = first
+        .values()
+        .filter_map(|(_, _, hit)| finding(path, &lines, hit, &mut redacted))
         .collect();
     // A provider key is also a secret assignment; report it once.
     let keys: BTreeSet<usize> = found
@@ -272,6 +318,17 @@ fn score(findings: &[Finding]) -> (u32, &'static str) {
         *total = (*total + f.severity.deduction()).min(MAX_DEDUCTION_PER_RULE);
     }
     let score = 100u32.saturating_sub(deductions.values().sum());
+    // A repository that can be exploited never earns a good grade, however
+    // little else is wrong with it.
+    let critical = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .count();
+    let score = match critical {
+        0 => score,
+        1 => score.min(69),
+        _ => score.min(59),
+    };
     let grade = match score {
         97.. => "A+",
         90.. => "A",
@@ -329,10 +386,17 @@ pub fn scan_files(files: &[SourceFile]) -> Result<ScanReport, ScanError> {
 
     let mut collected = Collected::default();
     let (mut scanned, mut skipped) = (0, 0);
+    let mut partial = false;
     for file in ordered {
         if paths::is_non_production(&file.path) {
             skipped += 1;
+        } else if file.content == NOT_UTF8 {
+            partial = true;
+            collected
+                .warnings
+                .push(format!("{}: not UTF-8 text, not scanned", file.path));
         } else if file.content.len() > MAX_FILE_BYTES {
+            partial = true;
             collected
                 .warnings
                 .push(format!("{}: larger than 1 MB, not scanned", file.path));
@@ -360,11 +424,13 @@ pub fn scan_files(files: &[SourceFile]) -> Result<ScanReport, ScanError> {
         && let Some(file) = files.iter().find(|f| f.path == actor.file)
     {
         let hit = Hit::new("TENON-GRAPH-01", actor.offset);
-        findings.extend(finding(&actor.file, &Lines::new(&file.content), &hit));
+        let lines = Lines::new(&file.content);
+        findings.extend(finding(&actor.file, &lines, &hit, &mut Redacted::default()));
     }
 
     findings.sort_by(|a, b| {
-        (&a.file, a.line, a.rule_id, a.column).cmp(&(&b.file, b.line, b.rule_id, b.column))
+        (&a.file, a.line, a.rule_id, a.severity, a.column)
+            .cmp(&(&b.file, b.line, b.rule_id, b.severity, b.column))
     });
     findings.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.rule_id == b.rule_id);
     tools.sort_by(|a, b| (&a.name, &a.file, a.line).cmp(&(&b.name, &b.file, b.line)));
@@ -373,6 +439,7 @@ pub fn scan_files(files: &[SourceFile]) -> Result<ScanReport, ScanError> {
     let (score, grade) = score(&findings);
     Ok(ScanReport {
         matrix: owasp::matrix(&findings),
+        partial,
         policy_toml: policy::generate(&tools, &urls),
         findings,
         score,
@@ -418,7 +485,7 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<SourceFile>) -> Result<(), S
                 let bytes = std::fs::read(&path).map_err(|e| failed(&path, e))?;
                 match String::from_utf8(bytes) {
                     Ok(text) => text,
-                    Err(_) => continue,
+                    Err(_) => NOT_UTF8.to_string(),
                 }
             };
             files.push(SourceFile::new(relative, content));

@@ -9,6 +9,9 @@ use regex::Regex;
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"sk-ant-[A-Za-z0-9_\-]{20,}|sk-proj-[A-Za-z0-9_\-]{20,}|\bsk-[A-Za-z0-9]{40,}",
+        r"|sk-svcacct-[A-Za-z0-9_\-]{20,}|sk-admin-[A-Za-z0-9_\-]{20,}",
+        // A JSON Web Token: header and claims are both base64 of `{"`.
+        r"|\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{16,}",
         r"|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,}|\bAKIA[0-9A-Z]{16}\b",
         r"|xox[baprs]-[A-Za-z0-9\-]{20,}|AIza[0-9A-Za-z_\-]{35}|[sr]k_live_[0-9a-zA-Z]{20,}",
     ))
@@ -24,6 +27,22 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         r#"["']?\s*[:=]\s*["']([^"'\s]{12,})["']"#,
     ))
     .expect("static regex")
+});
+
+/// `NAME=value` and `name: value` with nothing quoted, one per line. Group 1 is
+/// the name, group 2 the value. No brackets or commas, so code is not matched.
+static UNQUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?im)^[ \t]*(?:export[ \t]+|-[ \t]+)?",
+        r"([A-Z0-9_.\-]*(?:key|secret|password|passwd|token|credential)[A-Z0-9_\-]*)",
+        r#"[ \t]*[:=][ \t]*([^\s"'#(){}\[\],;]{12,})[ \t]*(?:#.*)?\r?$"#,
+    ))
+    .expect("static regex")
+});
+
+/// A quoted run long and varied enough to be a key, whatever it is named.
+static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'`]([A-Za-z0-9+/_\-]{24,}={0,2})["'`]"#).expect("static regex")
 });
 
 /// Credentials in command lines and URLs, where nothing is quoted. Group 1 is
@@ -58,6 +77,10 @@ fn is_placeholder(value: &str) -> bool {
         "placeholder",
         "changeme",
         "replace",
+        "sample",
+        "insert",
+        "redacted",
+        "todo",
         "****",
         "....",
     ]
@@ -86,27 +109,87 @@ fn looks_random(value: &str) -> bool {
     digit && (mixed_case || long_key)
 }
 
+/// Whether a secret-looking name in fact describes where or what a secret is.
+fn describes(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let suffix = [
+        "header", "name", "url", "type", "field", "path", "file", "endpoint", "param", "prefix",
+        "_id", "regex", "pattern", "arn",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s));
+    // Paging markers are handed to every caller; they open nothing.
+    let plain: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let paging = [
+        "pagetoken",
+        "pagination",
+        "cursor",
+        "continuation",
+        "synctoken",
+    ]
+    .iter()
+    .any(|s| plain.contains(s))
+        || plain.starts_with("nexttoken");
+    suffix || paging
+}
+
+fn is_secret_value(value: &str) -> bool {
+    !value.starts_with(['$', '<', '{', '%']) && !is_placeholder(value)
+}
+
 /// Ranges of values assigned to secret-looking names.
 pub fn assignments(text: &str) -> Vec<Range<usize>> {
     ASSIGNMENT
         .captures_iter(text)
         .filter_map(|c| {
-            let name = c[1].to_ascii_lowercase();
             let value = c.get(2)?;
-            let describes = [
-                "header", "name", "url", "type", "field", "path", "file", "endpoint", "param",
-                "prefix", "_id", "regex", "pattern",
-            ]
-            .iter()
-            .any(|s| name.ends_with(s));
-            let reference = value.as_str().starts_with(['$', '<', '{', '%']);
-            (!describes
-                && !reference
-                && !is_placeholder(value.as_str())
-                && looks_random(value.as_str()))
-            .then(|| value.range())
+            (!describes(&c[1]) && is_secret_value(value.as_str()) && looks_random(value.as_str()))
+                .then(|| value.range())
         })
         .collect()
+}
+
+/// The same for `.env` and YAML, where the value is written bare.
+pub fn unquoted_assignments(text: &str) -> Vec<Range<usize>> {
+    UNQUOTED
+        .captures_iter(text)
+        .filter_map(|c| {
+            let value = c.get(2)?;
+            let found = value.as_str();
+            let mixed = found.bytes().any(|b| b.is_ascii_digit())
+                && found.bytes().any(|b| b.is_ascii_alphabetic());
+            let elsewhere = found.contains("://")
+                || found.starts_with(['/', '.', '~', '*', '&', '!'])
+                || found.starts_with("arn:");
+            (!describes(&c[1]) && is_secret_value(found) && mixed && !elsewhere)
+                .then(|| value.range())
+        })
+        .collect()
+}
+
+/// Bits of information per character.
+fn entropy(value: &str) -> f64 {
+    let mut counts = [0u32; 256];
+    for byte in value.bytes() {
+        counts[usize::from(byte)] += 1;
+    }
+    let length = value.len() as f64;
+    counts
+        .iter()
+        .filter(|&&n| n > 0)
+        .map(|&n| {
+            let p = f64::from(n) / length;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+fn high_entropy(value: &str) -> bool {
+    let has = |f: fn(&u8) -> bool| value.bytes().any(|b| f(&b));
+    has(u8::is_ascii_digit)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_uppercase)
+        && entropy(value) >= 4.0
 }
 
 /// Redacts an argument list, including a value that follows a secret flag.
@@ -125,10 +208,27 @@ pub fn redact_args(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// [`redact`], plus any quoted literal random enough to be a key. For code
+/// quoted back in reports, where hiding too much costs nothing.
+pub fn redact_snippet(line: &str) -> String {
+    let literals = LITERAL
+        .captures_iter(line)
+        .filter_map(|c| c.get(1))
+        .filter(|m| high_entropy(m.as_str()))
+        .map(|m| m.range())
+        .collect();
+    replace(line, literals)
+}
+
 /// Replaces every credential in `line`.
 pub fn redact(line: &str) -> String {
-    let mut ranges: Vec<Range<usize>> = TOKEN.find_iter(line).map(|m| m.range()).collect();
+    replace(line, Vec::new())
+}
+
+fn replace(line: &str, mut ranges: Vec<Range<usize>>) -> String {
+    ranges.extend(TOKEN.find_iter(line).map(|m| m.range()));
     ranges.extend(assignments(line));
+    ranges.extend(unquoted_assignments(line));
     for pattern in ARGUMENTS.iter() {
         let found = pattern.captures_iter(line).filter_map(|c| c.get(1));
         // `${VAR}` names a secret without containing it.

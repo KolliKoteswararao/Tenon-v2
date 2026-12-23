@@ -107,7 +107,7 @@ pub fn declared(s: &Source, line_of: &dyn Fn(usize) -> usize) -> Vec<Tool> {
                 Lang::Python => python_block(&s.code, at, whole.end()),
                 Lang::Rust => {
                     let open = s.code[whole.end()..].find('{').map(|i| whole.end() + i);
-                    open.map_or(s.code.len(), |o| s.closing(o, b'{', b'}'))
+                    open.map_or(s.code.len(), |o| s.closing(o))
                 }
             };
             Some(Tool {

@@ -369,9 +369,10 @@ fn tool_manifest(raw: &str, path: &str, list: &[Value], out: &mut ConfigScan) {
                 .push(Hit::new("TENON-SCHEMA-01", at).fix("true", "false"));
         }
         for string in &text {
-            if crate::detect::is_injection(string) {
-                out.hits
-                    .push(Hit::new("TENON-POISON-02", locate(raw, start, string)));
+            if let Some(severity) = crate::detect::judge_text(string) {
+                let mut hit = Hit::new("TENON-POISON-02", locate(raw, start, string));
+                hit.severity = severity;
+                out.hits.push(hit);
             }
         }
         out.actors.push(Actor {

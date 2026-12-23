@@ -174,19 +174,29 @@ it. The check protects against web pages, not against local programs.
 - **No data-flow analysis.** Rules are lexical and judge the call site. A value
   that becomes attacker-controlled through several functions or files can be
   missed, and a harmless dynamic value can be flagged.
-- **Some files are not scored**: tests, fixtures, examples, docs and benchmarks.
-  Code that ships from such a folder is missed. Hosted scans read at most 150
-  files of 1 MB each and say when they are partial.
+- **Some files are not scored**: tests, fixtures, examples, docs, benchmarks
+  and build output. Code that ships from such a folder is missed. Hosted scans
+  read at most 150 files of 1 MB each and 20 MB in all. A report is marked
+  partial when an eligible file is skipped for any of these limits or is not
+  UTF-8.
+- **Local checks are taken at their word.** A containment check, a path
+  validator or a credential check near a call silences the finding, whether or
+  not it is correct.
 - **A good grade is not an audit.** It says the rules found nothing.
 
 **Local web platform**
 
-- The worker has no sign-in. Keep it on loopback. With `GITHUB_TOKEN` set,
-  anyone who can reach it can scan what the token can read.
+- The worker has no user accounts. One `TENON_OPERATOR_TOKEN` reads results not
+  confirmed public and, on a network address with `GITHUB_TOKEN` set, is needed
+  to scan; the worker will not start there without it. On loopback, any local
+  program can scan what `GITHUB_TOKEN` can read.
+- The web app does not send the operator token, so it cannot reopen a private
+  repository's stored result.
+- Request limits are per peer address. Behind a reverse proxy every caller
+  shares one. The worker does not terminate TLS.
 - Completed scans, including code snippets from private repositories, are stored
   unencrypted in `.tenon/worker-cache.db`. Only repositories GitHub confirms as
-  public are listed in the directory, but a private result is still served to
-  whoever asks the worker for it by name.
+  public are listed in the directory or served without the operator token.
 - The built-in Trust Center organization is a demonstration: both ends of its
   handshake run inside your worker.
 - Slack and Discord support sends a test message only; no alerts are sent

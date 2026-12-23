@@ -13,6 +13,7 @@ pub mod policy;
 pub mod rules;
 pub mod sarif;
 pub mod scan;
+mod scope;
 pub mod secrets;
 pub mod source;
 pub mod tools;
