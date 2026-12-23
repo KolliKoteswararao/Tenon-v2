@@ -1,0 +1,340 @@
+//! Turns files on disk into a running gateway, and captures new pins.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tenon_protocol::crypto::PublicKey;
+use tenon_protocol::lock::{LockDiff, McpLock, ToolsStatus};
+use tenon_protocol::receipt::ReceiptLog;
+
+use crate::bridge::Bridge;
+use crate::config::{Policy, ServerSpec, load_servers, spec_from_command};
+use crate::engine::{Engine, Options};
+use crate::keys;
+use crate::paths::Sandbox;
+use crate::policy::Mode;
+use crate::rpc;
+use crate::transport::{self, Link, ShieldIdentity};
+
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct LaunchArgs {
+    pub server: Option<String>,
+    /// The command after `--`, when the server is a child process.
+    pub command: Vec<String>,
+    pub config: Option<PathBuf>,
+    pub lock: PathBuf,
+    pub policy: PathBuf,
+    pub mode: Option<Mode>,
+    /// `off`, or an address overriding `tenon.toml`.
+    pub bridge: Option<String>,
+}
+
+fn directory(file: &Path) -> PathBuf {
+    match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The server to run, described by what will actually be executed.
+fn server_spec(args: &LaunchArgs) -> Result<ServerSpec, String> {
+    let name = args.server.clone().unwrap_or_else(|| "server".into());
+    let configured = match &args.config {
+        Some(path) => Some(
+            load_servers(path)
+                .map_err(|e| e.to_string())?
+                .remove(&name)
+                .ok_or_else(|| format!("server `{name}` is not in {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let Some((program, rest)) = args.command.split_first() else {
+        return configured.ok_or_else(|| "give a command after `--`, or --config".into());
+    };
+    let given = spec_from_command(&name, program, rest);
+    Ok(match configured {
+        Some(mut spec) => {
+            spec.pin.command = given.pin.command;
+            spec.pin.args = given.pin.args;
+            spec.command = given.command;
+            spec.args = given.args;
+            spec
+        }
+        None => given,
+    })
+}
+
+/// Why enforce mode must not start this server.
+fn refusal(lock: Option<&McpLock>, spec: &ServerSpec) -> Option<String> {
+    let Some(lock) = lock else {
+        return Some(
+            "there is no mcp-lock.json. Run `tenon lock` to pin this server's tools, then restart"
+                .into(),
+        );
+    };
+    if lock.tools_status == Some(ToolsStatus::PendingLiveCapture) {
+        return Some("mcp-lock.json has tools_status \"pending_live_capture\": no tool has been approved yet. Run `tenon lock` to capture them, review the file, then restart".into());
+    }
+    let drift = lock.server_drift(&spec.name, &spec.pin);
+    (!drift.is_empty()).then(|| {
+        format!(
+            "SERVER_DRIFT for `{}`: {} differs from mcp-lock.json. The server was not started. Review with `tenon diff`, and run `tenon lock` only if the change is yours",
+            spec.name,
+            drift.join(", ")
+        )
+    })
+}
+
+fn identity(
+    policy: &Policy,
+    policy_dir: &Path,
+    server: &str,
+) -> Result<Option<ShieldIdentity>, String> {
+    let Some(shield) = policy.servers.get(server).and_then(|s| s.shield.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(Some(ShieldIdentity {
+        client_id: shield.client_id.clone(),
+        keypair: keys::load(&policy_dir.join(&shield.key_file))?,
+        server_key: PublicKey::from_hex(&shield.public_key).map_err(|e| e.to_string())?,
+    }))
+}
+
+async fn bridge(policy: &Policy, choice: Option<&str>) -> std::sync::Arc<Bridge> {
+    let address = choice.unwrap_or(&policy.proxy.bridge);
+    if address == "off" {
+        return Bridge::disabled();
+    }
+    let started = match address.parse() {
+        Ok(address) => Bridge::start(address, policy.proxy.allowed_origins.clone())
+            .await
+            .map_err(|e| e.to_string()),
+        Err(_) => Err("not an IP:port".into()),
+    };
+    started.unwrap_or_else(|error| {
+        eprintln!("tenon: no live bridge on {address} ({error}); HOLD calls will be refused");
+        Bridge::disabled()
+    })
+}
+
+pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
+    let policy = Policy::load(&args.policy).map_err(|e| e.to_string())?;
+    let policy_dir = directory(&args.policy);
+    let mode = args.mode.unwrap_or(policy.proxy.mode);
+    let spec = server_spec(&args)?;
+
+    let lock = match McpLock::load(&args.lock) {
+        Ok(lock) => Some(lock),
+        Err(tenon_protocol::lock::LockError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            None
+        }
+        Err(error) if mode == Mode::Enforce => {
+            return Ok(Engine::refusing(format!(
+                "mcp-lock.json is unusable: {error}"
+            )));
+        }
+        Err(error) => {
+            eprintln!("tenon: audit: ignoring mcp-lock.json: {error}");
+            None
+        }
+    };
+    // Judged before anything is launched: a poisoned `NODE_OPTIONS` runs on spawn.
+    if let Some(reason) = refusal(lock.as_ref(), &spec) {
+        match mode {
+            Mode::Enforce => return Ok(Engine::refusing(reason)),
+            Mode::Audit => eprintln!("tenon: audit: {reason}"),
+        }
+    }
+    let pinned = lock
+        .as_ref()
+        .filter(|l| l.tools_status != Some(ToolsStatus::PendingLiveCapture))
+        .map(|l| l.for_server(&spec.name));
+
+    let mut quarantined = BTreeSet::new();
+    let mut client_id = "tenon-proxy".to_string();
+    let link: Link = if let Some(identity) = identity(&policy, &policy_dir, &spec.name)? {
+        client_id = identity.client_id.clone();
+        let expected = match &pinned {
+            Some(pinned) => pinned.clone(),
+            None => McpLock::from_tools(&[]).map_err(|e| e.to_string())?,
+        };
+        match transport::shielded(&spec, identity, expected, policy.lock.drift, mode).await {
+            Ok(shielded) => {
+                quarantined = shielded.session.quarantined;
+                shielded.link
+            }
+            Err(error) => return Ok(Engine::refusing(error.to_string())),
+        }
+    } else if spec.command.is_some() {
+        transport::stdio(&spec).map_err(|e| e.to_string())?
+    } else {
+        transport::http(&spec).map_err(|e| e.to_string())?
+    };
+
+    let root = policy_dir.join(&policy.sandbox.workspace_root);
+    let sandbox = Sandbox::new(&root, &policy.sandbox.deny_paths)
+        .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
+    let state = policy_dir.join(".tenon");
+    let receipts = keys::load_or_create(&state.join("receipts.key")).and_then(|key| {
+        ReceiptLog::open(&state.join("receipts.db"), key).map_err(|e| e.to_string())
+    });
+    let receipts = match receipts {
+        // The writer lives as long as a sender does.
+        Ok(log) => Some(log.sender()),
+        Err(error) => {
+            eprintln!("tenon: receipts are off: {error}");
+            None
+        }
+    };
+    let options = Options {
+        server_name: spec.name.clone(),
+        client_id,
+        mode,
+        drift: policy.lock.drift,
+        sandbox,
+        egress: policy
+            .egress
+            .allow
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect(),
+        overrides: policy.overrides(),
+        pinned,
+        quarantined,
+        bridge: bridge(&policy, args.bridge.as_deref()).await,
+        receipts,
+        hold_timeout: Duration::from_secs(policy.proxy.hold_timeout_secs),
+    };
+    Ok(Engine::start(options, link))
+}
+
+/// Sends a request on a bare link and waits for its answer.
+async fn call(
+    link: &mut Link,
+    number: usize,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let id = json!(format!("{}{number}", rpc::INTERNAL_ID));
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    link.to_server
+        .send(request)
+        .await
+        .map_err(|_| "the server exited".to_string())?;
+    let answer = async {
+        while let Some(message) = link.from_server.recv().await {
+            if message.get("id") == Some(&id) && message.get("method").is_none() {
+                return Ok(message);
+            }
+        }
+        Err("the server closed the connection".to_string())
+    };
+    let answer = tokio::time::timeout(CAPTURE_TIMEOUT, answer)
+        .await
+        .map_err(|_| format!("{method} timed out"))??;
+    match answer.get("error") {
+        Some(error) => Err(format!("{method} failed: {error}")),
+        None => Ok(answer["result"].clone()),
+    }
+}
+
+async fn live_tools(spec: &ServerSpec) -> Result<McpLock, String> {
+    let mut link = if spec.command.is_some() {
+        transport::stdio(spec)
+    } else {
+        transport::http(spec)
+    }
+    .map_err(|e| e.to_string())?;
+    let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "tenon-lock", "version": env!("CARGO_PKG_VERSION")}});
+    call(&mut link, 0, "initialize", hello).await?;
+    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    link.to_server
+        .send(ready)
+        .await
+        .map_err(|_| "the server exited".to_string())?;
+    let mut tools = Vec::new();
+    let mut params = json!({});
+    for page in 1..=100 {
+        let result = call(&mut link, page, "tools/list", params).await?;
+        tools.extend(result["tools"].as_array().cloned().unwrap_or_default());
+        match result.get("nextCursor") {
+            Some(next) if !next.is_null() => params = json!({"cursor": next}),
+            _ => return McpLock::from_tools(&tools).map_err(|e| e.to_string()),
+        }
+    }
+    Err("tools/list has too many pages".into())
+}
+
+/// Connects to every configured server and pins what it says now. Any failure
+/// fails the whole capture, so a lock is never half true.
+pub async fn capture(config: &Path, policy: &Path) -> Result<McpLock, String> {
+    let policy_dir = directory(policy);
+    let policy = Policy::load(policy).map_err(|e| e.to_string())?;
+    let servers = load_servers(config).map_err(|e| e.to_string())?;
+    if servers.is_empty() {
+        return Err(format!("{} configures no servers", config.display()));
+    }
+    let mut lock = McpLock::from_tools(&[]).map_err(|e| e.to_string())?;
+    for (name, spec) in servers {
+        let live = match identity(&policy, &policy_dir, &name)? {
+            Some(identity) => transport::shield_tools(&spec, &identity)
+                .await
+                .map_err(|e| e.to_string()),
+            None => live_tools(&spec).await,
+        }
+        .map_err(|e| format!("server `{name}`: {e}"))?;
+        for (tool, hash) in &live.tools {
+            lock.tools
+                .entry(tool.clone())
+                .or_insert_with(|| hash.clone());
+        }
+        let mut pin = spec.pin;
+        pin.tools = Some(live.tools);
+        lock.servers.insert(name, pin);
+    }
+    lock.tools_status = Some(ToolsStatus::Pinned);
+    Ok(lock)
+}
+
+#[derive(Debug, Default)]
+pub struct ServerDiff {
+    pub launch: Vec<String>,
+    pub tools: LockDiff,
+}
+
+/// What `tenon lock` would change, per server. Servers with no difference are
+/// left out. A server whose launch drifted is not started.
+pub async fn diff(
+    lock: &McpLock,
+    config: &Path,
+    policy: &Path,
+) -> Result<BTreeMap<String, ServerDiff>, String> {
+    let policy_dir = directory(policy);
+    let policy = Policy::load(policy).map_err(|e| e.to_string())?;
+    let mut found = BTreeMap::new();
+    for (name, spec) in load_servers(config).map_err(|e| e.to_string())? {
+        let mut difference = ServerDiff {
+            launch: lock.server_drift(&name, &spec.pin),
+            ..ServerDiff::default()
+        };
+        if difference.launch.is_empty() {
+            let live = match identity(&policy, &policy_dir, &name)? {
+                Some(identity) => transport::shield_tools(&spec, &identity)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => live_tools(&spec).await,
+            }
+            .map_err(|e| format!("server `{name}`: {e}"))?;
+            difference.tools = lock.for_server(&name).diff(&live);
+        }
+        if !difference.launch.is_empty() || !difference.tools.is_empty() {
+            found.insert(name, difference);
+        }
+    }
+    Ok(found)
+}

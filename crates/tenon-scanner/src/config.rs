@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
-use tenon_protocol::lock::ServerPin;
+use tenon_protocol::lock::{ServerPin, is_execution_variable};
 
 use crate::detect::{Hit, is_local_url};
 use crate::graph::{Actor, NodeKind};
@@ -178,6 +178,46 @@ fn launched<'a>(tokens: &[&'a str]) -> Option<Package<'a>> {
     })
 }
 
+/// What is pinned about one `mcpServers` entry, with credentials redacted. The
+/// scanner and the proxy must build this identically, or every start is drift.
+pub fn server_pin(spec: &Map<String, Value>) -> ServerPin {
+    let text = |key: &str| spec.get(key).and_then(Value::as_str);
+    let args: Vec<&str> = spec
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let object = |key: &str| {
+        spec.get(key)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+    };
+    ServerPin {
+        command: text("command").map(secrets::redact),
+        args: secrets::redact_args(&args),
+        url: text("url")
+            .or_else(|| text("serverUrl"))
+            .map(secrets::redact),
+        env: object("env")
+            .map(|(name, value)| {
+                let value = is_execution_variable(name).then(|| {
+                    secrets::redact(
+                        &value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_string),
+                    )
+                });
+                (name.clone(), value)
+            })
+            .collect(),
+        headers: object("headers")
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect(),
+        tools: None,
+    }
+}
+
 fn server(raw: &str, path: &str, name: &str, spec: &Map<String, Value>, out: &mut ConfigScan) {
     let start = locate(raw, 0, name);
     let line = raw[..start].matches('\n').count() + 1;
@@ -233,22 +273,7 @@ fn server(raw: &str, path: &str, name: &str, spec: &Map<String, Value>, out: &mu
         }
     }
 
-    let text = |key: &str| spec.get(key).and_then(Value::as_str);
-    let args: Vec<&str> = spec
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    out.servers.push((
-        name.to_string(),
-        ServerPin {
-            command: text("command").map(secrets::redact),
-            args: secrets::redact_args(&args),
-            url: text("url")
-                .or_else(|| text("serverUrl"))
-                .map(secrets::redact),
-        },
-    ));
+    out.servers.push((name.to_string(), server_pin(spec)));
 
     out.actors.push(Actor {
         name: name.to_string(),

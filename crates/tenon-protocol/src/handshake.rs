@@ -417,6 +417,16 @@ impl ServerGate {
         &self.store
     }
 
+    /// Checks that a `SYN` really comes from a registered client. Call this
+    /// before doing any upstream work on its behalf; it reserves nothing.
+    pub fn authenticate_syn(&self, syn: &Syn, now_ms: u64) -> Result<(), HandshakeError> {
+        self.clients.verify(&syn.body.client_id, syn, now_ms)?;
+        if !within_skew(syn.body.timestamp_ms, now_ms) {
+            return Err(HandshakeError::ClockSkew);
+        }
+        Ok(())
+    }
+
     /// `live` must be built from the upstream server's current `tools/list`.
     pub async fn accept_syn(
         &self,
@@ -578,6 +588,34 @@ impl ClientHandshake {
         keypair: &Keypair,
         now_ms: u64,
     ) -> Result<(Ack, ClientSession), HandshakeError> {
+        self.verify_syn_ack(syn_ack, server_keys, now_ms)?;
+        let quarantined = match self.pinned.evaluate(&syn_ack.body.lock, self.mode) {
+            DriftVerdict::Clean => BTreeSet::new(),
+            DriftVerdict::Quarantine(tools) => tools,
+            DriftVerdict::Reset(diff) => return Err(HandshakeError::SchemaDrift(diff)),
+        };
+        self.acknowledge(syn_ack, quarantined, keypair, now_ms)
+    }
+
+    /// For audit mode: the server is authenticated exactly as above, but drift
+    /// is left for the caller to report and nothing is quarantined.
+    pub fn on_syn_ack_observing(
+        self,
+        syn_ack: &SynAck,
+        server_keys: &KeyRing,
+        keypair: &Keypair,
+        now_ms: u64,
+    ) -> Result<(Ack, ClientSession), HandshakeError> {
+        self.verify_syn_ack(syn_ack, server_keys, now_ms)?;
+        self.acknowledge(syn_ack, BTreeSet::new(), keypair, now_ms)
+    }
+
+    fn verify_syn_ack(
+        &self,
+        syn_ack: &SynAck,
+        server_keys: &KeyRing,
+        now_ms: u64,
+    ) -> Result<(), HandshakeError> {
         let body = &syn_ack.body;
         let sent = &self.syn.body;
         syn_ack.verify(server_keys, now_ms)?;
@@ -590,15 +628,21 @@ impl ClientHandshake {
         if !body.granted_scope.is_subset(&sent.requested_scope) {
             return Err(HandshakeError::Mismatch("server granted unrequested scope"));
         }
-        let quarantined = match self.pinned.evaluate(&body.lock, self.mode) {
-            DriftVerdict::Clean => BTreeSet::new(),
-            DriftVerdict::Quarantine(tools) => tools,
-            DriftVerdict::Reset(diff) => return Err(HandshakeError::SchemaDrift(diff)),
-        };
+        Ok(())
+    }
+
+    fn acknowledge(
+        self,
+        syn_ack: &SynAck,
+        quarantined: BTreeSet<String>,
+        keypair: &Keypair,
+        now_ms: u64,
+    ) -> Result<(Ack, ClientSession), HandshakeError> {
+        let body = &syn_ack.body;
         let ack = Signed::sign(
             AckBody {
                 session_id: body.session_id.clone(),
-                client_id: sent.client_id.clone(),
+                client_id: self.syn.body.client_id.clone(),
                 server_nonce: body.server_nonce.clone(),
                 accepted_lock_hash: body.lock.lock_hash()?,
                 quarantined: quarantined.clone(),

@@ -51,6 +51,8 @@ pub struct McpLock {
 #[serde(rename_all = "snake_case")]
 pub enum ToolsStatus {
     PendingLiveCapture,
+    /// Written by `tenon lock` from a live `tools/list`.
+    Pinned,
 }
 
 /// A server entry from an MCP client config, with credentials redacted.
@@ -62,6 +64,42 @@ pub struct ServerPin {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Configured environment variable names. A value is kept only for
+    /// variables that choose what code runs or where traffic goes, so that
+    /// rotating a credential is never drift and no secret is written down.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, Option<String>>,
+    /// Configured HTTP header names, lowercased. Values are never pinned.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub headers: BTreeSet<String>,
+    /// This server's tools, when a lock covers more than one server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, ToolLock>>,
+}
+
+/// Variables whose *value* changes what executes.
+const EXECUTION_VARIABLES: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NPM_CONFIG_REGISTRY",
+    "PIP_INDEX_URL",
+    "UV_INDEX_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "BASH_ENV",
+    "PATH",
+];
+
+/// Case-insensitive: Windows ignores the case of variable names, and many
+/// tools honour `http_proxy` as well as `HTTP_PROXY`.
+pub fn is_execution_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("DYLD_") || EXECUTION_VARIABLES.contains(&name.as_str())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +236,44 @@ impl McpLock {
             return Err(LockError::UnsupportedVersion(lock.version));
         }
         Ok(lock)
+    }
+
+    /// How `live` differs from the pinned launch of server `name`. Empty means
+    /// it is exactly what was approved. Check this *before* launching it.
+    pub fn server_drift(&self, name: &str, live: &ServerPin) -> Vec<String> {
+        let Some(pinned) = self.servers.get(name) else {
+            return vec!["server is not pinned".into()];
+        };
+        let mut drift = Vec::new();
+        if pinned.command != live.command {
+            drift.push("command".to_string());
+        }
+        if pinned.args != live.args {
+            drift.push("args".into());
+        }
+        if pinned.url != live.url {
+            drift.push("url".into());
+        }
+        let names: BTreeSet<&String> = pinned.env.keys().chain(live.env.keys()).collect();
+        for variable in names {
+            if pinned.env.get(variable) != live.env.get(variable) {
+                drift.push(format!("env.{variable}"));
+            }
+        }
+        if pinned.headers != live.headers {
+            drift.push("headers".into());
+        }
+        drift
+    }
+
+    /// The lock as it applies to one server: that server's own tools where they
+    /// were captured separately, otherwise the whole tool map.
+    pub fn for_server(&self, name: &str) -> Self {
+        let mut lock = self.clone();
+        if let Some(tools) = self.servers.get(name).and_then(|s| s.tools.clone()) {
+            lock.tools = tools;
+        }
+        lock
     }
 
     /// Writes through a temporary file so a crash cannot leave a half lock.

@@ -138,6 +138,8 @@ pub trait SessionStore: Send + Sync {
 
 struct Entry {
     session: Session,
+    /// When the client last made a request; lookups by the server don't count.
+    last_used_ms: u64,
     window: ReplayWindow,
     reads: TokenBucket,
     writes: TokenBucket,
@@ -157,6 +159,7 @@ pub struct InMemoryStore {
     state: Mutex<State>,
     quota: QuotaPolicy,
     session_ttl_ms: u64,
+    idle_ms: u64,
 }
 
 impl InMemoryStore {
@@ -167,7 +170,74 @@ impl InMemoryStore {
             state: Mutex::default(),
             quota,
             session_ttl_ms,
+            idle_ms: u64::MAX,
         }
+    }
+
+    /// Also ends a session this long after its last request.
+    pub fn with_idle_timeout(mut self, idle_ms: u64) -> Self {
+        self.idle_ms = idle_ms;
+        self
+    }
+
+    /// Whether state is held for `session_id`, expired or not.
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.lock().sessions.contains_key(session_id)
+    }
+
+    /// Established sessions currently held.
+    pub fn len(&self) -> usize {
+        self.lock().sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Frees everything that has expired, including replay windows, and returns
+    /// the ids of the sessions removed. Lookups expire lazily on their own;
+    /// this reclaims sessions nobody asks about again.
+    pub fn reap(&self, now_ms: u64) -> Vec<String> {
+        let mut state = self.lock();
+        state
+            .nonces
+            .retain(|_, forget_after| *forget_after >= now_ms);
+        state.pending.retain(|_, p| now_ms < p.expires_ms);
+        let dead: Vec<String> = state
+            .sessions
+            .iter()
+            .filter(|(_, entry)| self.expired(entry, now_ms))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &dead {
+            state.sessions.remove(id);
+        }
+        dead
+    }
+
+    fn expired(&self, entry: &Entry, now_ms: u64) -> bool {
+        now_ms >= entry.session.expires_ms
+            || now_ms.saturating_sub(entry.last_used_ms) >= self.idle_ms
+    }
+
+    /// The session, if it has not expired. An expired one is removed here.
+    fn live<'a>(
+        &self,
+        state: &'a mut State,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<&'a mut Entry, StoreError> {
+        if state
+            .sessions
+            .get(session_id)
+            .is_some_and(|entry| self.expired(entry, now_ms))
+        {
+            state.sessions.remove(session_id);
+        }
+        state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(StoreError::SessionUnknown)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -181,18 +251,6 @@ impl Default for InMemoryStore {
     fn default() -> Self {
         Self::new(QuotaPolicy::default(), Self::DEFAULT_SESSION_TTL_MS)
     }
-}
-
-fn live<'a>(
-    state: &'a mut State,
-    session_id: &str,
-    now_ms: u64,
-) -> Result<&'a mut Entry, StoreError> {
-    state
-        .sessions
-        .get_mut(session_id)
-        .filter(|entry| now_ms < entry.session.expires_ms)
-        .ok_or(StoreError::SessionUnknown)
 }
 
 #[async_trait]
@@ -221,7 +279,7 @@ impl SessionStore for InMemoryStore {
     async fn put_pending(&self, pending: PendingHandshake, now_ms: u64) -> Result<(), StoreError> {
         let mut state = self.lock();
         state.pending.retain(|_, p| now_ms < p.expires_ms);
-        state.sessions.retain(|_, e| now_ms < e.session.expires_ms);
+        state.sessions.retain(|_, e| !self.expired(e, now_ms));
         state.pending.insert(pending.session_id.clone(), pending);
         Ok(())
     }
@@ -261,6 +319,7 @@ impl SessionStore for InMemoryStore {
             pending.session_id,
             Entry {
                 session: session.clone(),
+                last_used_ms: now_ms,
                 window: ReplayWindow::default(),
                 reads: TokenBucket::new(self.quota.read_per_minute, now_ms),
                 writes: TokenBucket::new(self.quota.write_per_minute, now_ms),
@@ -270,7 +329,8 @@ impl SessionStore for InMemoryStore {
     }
 
     async fn session(&self, session_id: &str, now_ms: u64) -> Result<Session, StoreError> {
-        live(&mut self.lock(), session_id, now_ms).map(|entry| entry.session.clone())
+        self.live(&mut self.lock(), session_id, now_ms)
+            .map(|entry| entry.session.clone())
     }
 
     async fn admit(
@@ -282,8 +342,10 @@ impl SessionStore for InMemoryStore {
         now_ms: u64,
     ) -> Result<Session, StoreError> {
         let mut state = self.lock();
-        let entry = live(&mut state, session_id, now_ms)?;
+        let entry = self.live(&mut state, session_id, now_ms)?;
         entry.window.check_and_set(seq)?;
+        // Only a fresh sequence number restarts the idle clock.
+        entry.last_used_ms = entry.last_used_ms.max(now_ms);
         if let Some(tool) = tool {
             if entry.session.quarantined.contains(tool) {
                 return Err(StoreError::Quarantined(tool.to_string()));
