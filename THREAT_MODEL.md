@@ -191,6 +191,10 @@ it. The check protects against web pages, not against local programs.
 - **Local checks are taken at their word.** A containment check, a path
   validator or a credential check near a call silences the finding, whether or
   not it is correct.
+- **Variable indirection is out of scope.** The static scanner is lexical and
+  does not trace a caller's input into another variable: after
+  `const p = args.p`, a read of `p` is not reported as a read of the caller's
+  path.
 - **A good grade is not an audit.** It says the rules found nothing.
 
 **Web platform**
