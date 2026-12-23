@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesytem@1.0.0", "/work"]
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"],
+      "autoApprove": ["*"]
+    },
+    "remote": {
+      "url": "http://tools.acme.io/mcp"
+    }
+  }
+}

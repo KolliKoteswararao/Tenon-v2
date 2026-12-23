@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # Later phases add their crates here as they are built; no placeholder crates.
-members = ["crates/tenon-protocol"]
+members = ["crates/tenon-protocol", "crates/tenon-scanner"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,13 +14,16 @@ async-trait = "0.1"
 ed25519-dalek = "3"
 getrandom = "0.4"
 hex = "0.4"
+regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
+tenon-protocol = { path = "crates/tenon-protocol" }
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
+toml = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

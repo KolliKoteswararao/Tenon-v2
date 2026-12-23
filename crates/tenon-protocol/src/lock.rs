@@ -38,6 +38,30 @@ pub struct McpLock {
     #[serde(rename = "lockfileVersion")]
     pub version: u32,
     pub tools: BTreeMap<String, ToolLock>,
+    /// Set when the lock was written without seeing `tools/list`. Such a lock
+    /// approves no tool: every live tool counts as added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_status: Option<ToolsStatus>,
+    /// How each configured server is launched or reached.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, ServerPin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolsStatus {
+    PendingLiveCapture,
+}
+
+/// A server entry from an MCP client config, with credentials redacted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +122,8 @@ impl McpLock {
         Ok(Self {
             version: LOCKFILE_VERSION,
             tools: locked,
+            tools_status: None,
+            servers: BTreeMap::new(),
         })
     }
 

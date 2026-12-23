@@ -1,0 +1,8 @@
+{
+  "name": "vulnerable-mcp-server",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "latest",
+    "express": "^5.0.0"
+  }
+}

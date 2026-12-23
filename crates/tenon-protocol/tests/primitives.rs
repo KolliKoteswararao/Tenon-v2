@@ -277,3 +277,31 @@ fn zwnj_survives_only_next_to_indic_or_arabic_script() {
         assert_eq!(strip_hidden(dirty).0, clean, "{dirty:?}");
     }
 }
+
+#[test]
+fn a_pending_lock_round_trips_and_approves_no_tool() {
+    use tenon_protocol::lock::{DriftMode, DriftVerdict, McpLock, ToolsStatus};
+
+    let text = r#"{"lockfileVersion":1,"tools":{},"tools_status":"pending_live_capture",
+        "servers":{"files":{"command":"npx","args":["pkg"]}}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp-lock.json");
+    std::fs::write(&path, text).unwrap();
+    let pending = McpLock::load(&path).unwrap();
+    assert_eq!(pending.tools_status, Some(ToolsStatus::PendingLiveCapture));
+    pending.save(&path).unwrap();
+    assert_eq!(McpLock::load(&path).unwrap(), pending);
+
+    let live = McpLock::from_tools(&[serde_json::json!({"name": "read"})]).unwrap();
+    assert!(matches!(
+        pending.evaluate(&live, DriftMode::Strict),
+        DriftVerdict::Reset(_)
+    ));
+    let DriftVerdict::Quarantine(blocked) = pending.evaluate(&live, DriftMode::Quarantine) else {
+        panic!("an unpinned tool was not blocked");
+    };
+    assert!(blocked.contains("read"));
+    // A lock captured from tools carries neither new field.
+    let captured = serde_json::to_string(&live).unwrap();
+    assert!(!captured.contains("tools_status") && !captured.contains("servers"));
+}

@@ -1,0 +1,5 @@
+{
+  "name": "hardened-mcp-server",
+  "private": true,
+  "dependencies": { "@modelcontextprotocol/sdk": "1.20.0" }
+}
