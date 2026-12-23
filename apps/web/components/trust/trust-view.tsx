@@ -13,7 +13,7 @@ function Handshake({ attestation }: { attestation: Attestation }) {
   return (
     <>
       <p className="mt-2 max-w-prose text-sm text-muted">
-        Run when you loaded this page, between a proxy and a shield inside your local worker with
+        Run when you loaded this page, between a proxy and a shield inside the Tenon worker with
         keys made for this run. It shows the protocol working, not a remote deployment.
       </p>
       <ol className="mt-3 grid min-w-0 gap-2 md:grid-cols-3">
@@ -75,7 +75,7 @@ export function TrustView({ page }: { page: TrustPage }) {
   return (
     <div className="space-y-10">
       <header>
-        <p className="text-xs text-muted">Verified MCP Trust Center</p>
+        <p className="text-xs text-muted">{attested ? "Verified MCP Trust Center" : "MCP Trust Center"}</p>
         <h1 className="mt-1 font-serif text-4xl break-words sm:text-5xl">{page.name}</h1>
         <p className="mt-2 max-w-prose text-muted">{page.description}</p>
         <p

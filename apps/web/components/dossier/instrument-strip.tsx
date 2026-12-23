@@ -65,7 +65,7 @@ export function InstrumentStrip({ scan, origin }: { scan: ScanPayload; origin: s
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={`/api/badge/${encodeURIComponent(scan.owner)}/${encodeURIComponent(scan.repo)}`}
-              alt={`Tenon badge: grade ${scan.grade}`}
+              alt="Tenon badge for this repository"
               height={22}
               className="h-[22px]"
             />

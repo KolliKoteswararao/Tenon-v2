@@ -3,7 +3,10 @@
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use regex::Regex;
+use serde_json::Value;
 
 /// Provider key formats that identify themselves.
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -88,12 +91,44 @@ fn is_placeholder(value: &str) -> bool {
     .any(|p| lower.contains(p))
 }
 
-/// Offsets of provider-format tokens.
-pub fn tokens(text: &str) -> Vec<usize> {
+/// Whether `value` is, in its entirety, a Supabase `anon` JWT. Anything that
+/// cannot be read, or that mentions `service_role` at all, is not.
+fn is_public_anon_key(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let (Some(_), Some(payload), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    claims["role"] == "anon"
+        && claims["iss"]
+            .as_str()
+            .is_some_and(|issuer| issuer == "supabase" || issuer == "supabase-demo")
+        && !text.contains("service_role")
+}
+
+/// Offsets of provider-format tokens, and the rule each one falls under.
+pub fn tokens(text: &str) -> Vec<(&'static str, usize)> {
     TOKEN
         .find_iter(text)
         .filter(|m| !is_placeholder(m.as_str()))
-        .map(|m| m.start())
+        .map(|m| {
+            let rule = if is_public_anon_key(m.as_str()) {
+                "TENON-SECRET-03"
+            } else {
+                "TENON-SECRET-01"
+            };
+            (rule, m.start())
+        })
         .collect()
 }
 
@@ -134,7 +169,7 @@ fn describes(name: &str) -> bool {
 }
 
 fn is_secret_value(value: &str) -> bool {
-    !value.starts_with(['$', '<', '{', '%']) && !is_placeholder(value)
+    !value.starts_with(['$', '<', '{', '%']) && !is_placeholder(value) && !is_public_anon_key(value)
 }
 
 /// Ranges of values assigned to secret-looking names.

@@ -73,7 +73,7 @@ pub fn matrix(findings: &[Finding]) -> Matrix {
                 TileStatus::RuntimeOnly
             } else if hits.iter().any(serious) {
                 TileStatus::Failing
-            } else if hits.is_empty() {
+            } else if hits.iter().all(|f| f.severity == Severity::Info) {
                 TileStatus::Passing
             } else {
                 TileStatus::Warning
@@ -82,7 +82,8 @@ pub fn matrix(findings: &[Finding]) -> Matrix {
                 id,
                 name,
                 status,
-                findings: hits.len(),
+                // What is only information is not counted against a category.
+                findings: hits.iter().filter(|f| f.severity != Severity::Info).count(),
                 note: runtime.then(|| RUNTIME_NOTE.to_string()),
             }
         })

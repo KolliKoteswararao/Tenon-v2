@@ -1,4 +1,4 @@
-//! One positive and at least one negative case for each of the 25 rules.
+//! One positive and at least one negative case for each of the rules.
 
 mod common;
 use common::*;
@@ -14,8 +14,8 @@ fn py(body: &str) -> String {
 fn every_rule_is_registered_once() {
     let ids: std::collections::BTreeSet<_> =
         tenon_scanner::rules::RULES.iter().map(|r| r.id).collect();
-    assert_eq!(tenon_scanner::rules::RULES.len(), 25);
-    assert_eq!(ids.len(), 25);
+    assert_eq!(tenon_scanner::rules::RULES.len(), 26);
+    assert_eq!(ids.len(), 26);
 }
 
 #[test]

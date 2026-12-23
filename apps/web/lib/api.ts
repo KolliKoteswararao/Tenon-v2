@@ -1,4 +1,5 @@
-import { WORKER_URL } from "./config";
+import { WORKER_DOWN, WORKER_URL } from "./config";
+import { readWithStall } from "./stream";
 import type { ConfigAudit, Scenario, ScenarioId, ScanPayload } from "./types";
 
 export class WorkerError extends Error {
@@ -21,11 +22,7 @@ async function call(path: string, init?: RequestInit): Promise<Response> {
     response = await fetch(`${WORKER_URL}${path}`, init);
   } catch (cause) {
     if (init?.signal?.aborted) throw cause;
-    throw new WorkerError(
-      `Could not reach tenon-worker at ${WORKER_URL}. Start it with: cargo run -p tenon-worker`,
-      "worker_unreachable",
-      0,
-    );
+    throw new WorkerError(WORKER_DOWN, "worker_unreachable", 0);
   }
   if (response.ok) return response;
   const body = (await response.json().catch(() => null)) as {
@@ -93,7 +90,10 @@ export async function streamScan(
   if (!reader) throw new WorkerError("The worker sent an empty stream", "empty", 200);
   let buffer = "";
   for (;;) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readWithStall(reader).catch((cause: Error) => {
+      if (signal.aborted) throw cause;
+      throw new WorkerError(cause.message, "stream_interrupted", 0);
+    });
     if (done) break;
     buffer += value.replace(/\r/g, "");
     let end: number;

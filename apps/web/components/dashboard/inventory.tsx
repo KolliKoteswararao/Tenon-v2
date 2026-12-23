@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { HOSTED } from "@/lib/config";
 import { inventory, type ServerEntry } from "@/lib/inventory";
 import { input } from "../connect/field";
 
@@ -50,7 +51,7 @@ export function Inventory({ seen }: { seen: string[] }) {
         names and program or host names are shown; arguments, environment values and headers never
         leave the file.
       </p>
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3" hidden={HOSTED}>
         <button
           type="button"
           onClick={read}
@@ -68,7 +69,9 @@ export function Inventory({ seen }: { seen: string[] }) {
       </div>
       {error && <p className="text-sm text-block-text">{error}</p>}
       <label className="block min-w-0">
-        <span className="text-sm">Or paste any .mcp.json (it stays in this browser)</span>
+        <span className="text-sm">
+          {HOSTED ? "Paste" : "Or paste"} any .mcp.json (it stays in this browser)
+        </span>
         <textarea
           value={pasted}
           onChange={(event) => setPasted(event.target.value)}

@@ -72,7 +72,7 @@ async function demo(): Promise<TrustPage> {
   return {
     name: "Tenon Security (demo)",
     description:
-      "A demonstration organization. Its handshake and scorecard are produced by your local worker from the built-in hardened sample.",
+      "A demonstration organization. Its handshake and scorecard are produced by the Tenon worker from the built-in hardened sample.",
     demo: true,
     attestation: attestation.ok ? attestation.value : null,
     attestationNote: null,

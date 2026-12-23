@@ -11,6 +11,8 @@ pub enum Severity {
     High,
     Medium,
     Low,
+    /// Worth knowing, costs nothing: a value that is public by design.
+    Info,
 }
 
 impl Severity {
@@ -20,6 +22,7 @@ impl Severity {
             Self::High => 10,
             Self::Medium => 5,
             Self::Low => 2,
+            Self::Info => 0,
         }
     }
 }

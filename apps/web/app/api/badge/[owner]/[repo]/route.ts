@@ -1,4 +1,4 @@
-import { badgeSvg } from "@/lib/badge";
+import { badgeSvg, badgeValue, type BadgeScan } from "@/lib/badge";
 import { WORKER_URL } from "@/lib/config";
 import { parseGitHubRepo } from "@/lib/parse-github-repo";
 
@@ -22,23 +22,19 @@ export async function GET(
   { params }: { params: Promise<{ owner: string; repo: string }> },
 ) {
   const { owner, repo } = await params;
-  if (!parseGitHubRepo(`${owner}/${repo}`).ok) return svg(badgeSvg("?", "not a repository"), 0);
+  if (!parseGitHubRepo(`${owner}/${repo}`).ok) return svg(badgeSvg("not a repository"), 0);
   try {
     const path = `/v1/scans/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?optional=true`;
     const response = await fetch(`${WORKER_URL}${path}`, {
       cache: "no-store",
       signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok) return svg(badgeSvg("?", "unavailable"), 0);
-    const scan = (await response.json()) as {
-      grade: string;
-      score: number;
-      partial: boolean;
-    } | null;
-    if (!scan) return svg(badgeSvg("?", "not scanned"), 0);
-    const detail = `${scan.score}/100${scan.partial ? " partial" : ""}`;
-    return svg(badgeSvg(scan.grade, detail), 300);
+    if (!response.ok) return svg(badgeSvg("unavailable"), 0);
+    const scan = (await response.json()) as BadgeScan | null;
+    if (!scan) return svg(badgeSvg("not scanned"), 0);
+    const { value, color } = badgeValue(scan);
+    return svg(badgeSvg(value, color), 300);
   } catch {
-    return svg(badgeSvg("?", "unavailable"), 0);
+    return svg(badgeSvg("unavailable"), 0);
   }
 }

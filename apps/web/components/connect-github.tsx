@@ -5,13 +5,15 @@ import { FolderGit2, Lock, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { connect } from "@/lib/github";
+import { parseCredential, type Credential } from "@/lib/credential";
+import { BadCredentialError, connect } from "@/lib/github";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { supabase } from "@/lib/supabase";
 import { useApp } from "./providers";
 
 const STORE = "tenon-github";
-type Credential = { token: string } | { username: string };
+/** The last token Supabase handed over, so that a replay of it is ignored. */
+const SEEN_OAUTH = "tenon-github-oauth";
 
 const field =
   "min-w-0 flex-1 rounded border border-line-strong bg-paper px-3 py-2 font-mono text-sm outline-none focus:border-ink";
@@ -26,6 +28,8 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
   const [token, setToken] = useState("");
   const [username, setUsername] = useState("");
   const client = supabase();
+  /** Only the newest attempt may change anything. */
+  const attempt = useRef(0);
 
   useEffect(() => {
     const element = dialog.current;
@@ -35,39 +39,51 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
 
   const load = useCallback(
     async (credential: Credential, announce: boolean) => {
+      const mine = ++attempt.current;
       setBusy(true);
       setError(null);
       try {
         const next = await connect(credential);
+        if (mine !== attempt.current) return;
         setConnection(next);
         sessionStorage.setItem(STORE, JSON.stringify(credential));
         if (announce) toast.success(`Connected as ${next.account.login}`);
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        if (mine !== attempt.current) return;
+        const message = cause instanceof Error ? cause.message : String(cause);
+        if (cause instanceof BadCredentialError) sessionStorage.removeItem(STORE);
+        setError(message);
+        // The dialog may be closed, as after an OAuth redirect.
+        toast.error(message);
       } finally {
-        setBusy(false);
+        if (mine === attempt.current) setBusy(false);
       }
     },
     [setConnection],
   );
 
-  // Restore this tab's connection, or pick up the token Supabase OAuth returned.
+  // Restore this tab's connection, and pick up the token Supabase OAuth returns.
+  // A new sign-in wins over a stored credential, which may have expired. The
+  // same token again (Supabase replays it on reload) does not.
   useEffect(() => {
-    const stored = sessionStorage.getItem(STORE);
-    if (stored) {
-      void load(JSON.parse(stored) as Credential, false);
-      return;
-    }
+    const stored = parseCredential(sessionStorage.getItem(STORE));
+    if (stored) void load(stored, false);
+    else sessionStorage.removeItem(STORE);
     const subscription = client?.auth.onAuthStateChange((_event, session) => {
       const provider = session?.provider_token;
       // Supabase asks not to await inside this callback.
-      if (provider) setTimeout(() => void load({ token: provider }, true), 0);
+      if (!provider) return;
+      const replay = sessionStorage.getItem(SEEN_OAUTH) === provider;
+      if (replay && sessionStorage.getItem(STORE)) return;
+      sessionStorage.setItem(SEEN_OAUTH, provider);
+      setTimeout(() => void load({ token: provider }, true), 0);
     });
     return () => subscription?.data.subscription.unsubscribe();
   }, [client, load]);
 
   const disconnect = async () => {
     sessionStorage.removeItem(STORE);
+    sessionStorage.removeItem(SEEN_OAUTH);
     setConnection(null);
     setToken("");
     await client?.auth.signOut();
@@ -167,8 +183,14 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
               onClick={signIn}
               className={`${submit} flex w-full items-center justify-center gap-2`}
             >
-              <FolderGit2 size={15} /> Sign in with GitHub
+              <FolderGit2 size={15} /> Sign in with GitHub (public repositories)
             </button>
+          )}
+          {client && (
+            <p className="-mt-3 text-xs text-muted">
+              Sign-in asks only to read your profile (<code>read:user</code>), so it lists public
+              repositories. To list private ones, use a token below.
+            </p>
           )}
           <form
             onSubmit={(event) => {

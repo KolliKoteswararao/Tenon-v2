@@ -2,13 +2,14 @@ import type { Finding, Severity } from "@/lib/types";
 import { langOf } from "@/lib/shiki";
 import { Code, CopyButton } from "./code";
 
-export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
+export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
 
 export const SEVERITY_TONE: Record<Severity, string> = {
   critical: "border-block text-block-text",
   high: "border-block text-block-text",
   medium: "border-tainted text-tainted",
   low: "border-line-strong text-muted",
+  info: "border-line text-muted",
 };
 
 export const findingKey = (f: Finding) => `${f.rule_id}:${f.file_path}:${f.line}:${f.column}`;

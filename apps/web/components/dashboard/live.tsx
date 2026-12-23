@@ -1,9 +1,11 @@
 "use client";
 
-import { explain, type FeedItem, type Gateway, type Outcome } from "@/lib/gateway";
+import { explain, type FeedItem, type Outcome } from "@/lib/gateway";
 import { CopyButton } from "../code";
+import { LocalOnly } from "../local-only";
 import { ApprovalCard } from "./approval-card";
-import type { Link } from "./use-gateway";
+import { TokenForm } from "./token-form";
+import type { Bridge } from "./use-gateway";
 
 export const START_COMMAND =
   "tenon proxy --listen 127.0.0.1:8791 -- npx -y @modelcontextprotocol/server-filesystem .";
@@ -46,7 +48,17 @@ function Row({ item }: { item: FeedItem }) {
   );
 }
 
-export function Live({ link, state }: { link: Link; state: Gateway }) {
+export function Live({ link, state, token, problem, submitToken }: Bridge) {
+  if (link === "hosted") {
+    return (
+      <LocalOnly>
+        This hosted site cannot see your agent or approve its calls. Run the web app on the machine
+        where the proxy runs (<code className="font-mono">npm run dev</code> in{" "}
+        <code className="font-mono">apps/web</code>) and open{" "}
+        <code className="font-mono">http://127.0.0.1:4311/dashboard</code>.
+      </LocalOnly>
+    );
+  }
   return (
     <div className="space-y-6">
       {link === "offline" && (
@@ -69,6 +81,8 @@ export function Live({ link, state }: { link: Link; state: Gateway }) {
         </div>
       )}
 
+      {link === "locked" && <TokenForm problem={problem} onSubmit={submitToken} />}
+
       <section aria-labelledby="holds-title" aria-live="assertive">
         <h2 id="holds-title" className="font-serif text-2xl">
           Held calls <span className="font-mono text-base text-muted">{state.holds.length}</span>
@@ -78,7 +92,7 @@ export function Live({ link, state }: { link: Link; state: Gateway }) {
         ) : (
           <div className="mt-3 space-y-3">
             {state.holds.map((hold) => (
-              <ApprovalCard key={hold.request_id} hold={hold} />
+              token && <ApprovalCard key={hold.request_id} hold={hold} token={token} />
             ))}
           </div>
         )}

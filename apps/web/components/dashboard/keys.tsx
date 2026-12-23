@@ -154,6 +154,9 @@ function IngestToken() {
   );
 }
 
+// Nothing in v1 writes `gateway_identities`. Set this once a backend of yours does.
+const REGISTRY_WRITER = process.env.NEXT_PUBLIC_TENON_SUPABASE_WRITER === "1";
+
 interface Identity {
   id: string;
   client_id: string;
@@ -223,7 +226,7 @@ export function Keys() {
     <div className="space-y-8">
       <Rotation />
       <IngestToken />
-      <Registry />
+      {REGISTRY_WRITER && <Registry />}
     </div>
   );
 }

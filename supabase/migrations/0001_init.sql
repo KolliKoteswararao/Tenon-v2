@@ -9,13 +9,35 @@
 
 create schema if not exists private;
 
+-- Names that would let a stranger pose as Tenon, as part of the site, or as a
+-- well known vendor. An operator adds a legitimate owner by changing this list.
+create function private.is_reserved_slug(candidate text)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+    select candidate ~ '^tenon(-|$)' or candidate = any (array[
+        -- the site and its roles
+        'admin', 'administrator', 'api', 'app', 'auth', 'billing', 'connect',
+        'dashboard', 'directory', 'docs', 'help', 'official', 'root', 'scan',
+        'security', 'status', 'support', 'system', 'trust', 'verified', 'www',
+        -- brands
+        'amazon', 'anthropic', 'apple', 'aws', 'chatgpt', 'claude', 'cloudflare',
+        'cursor', 'discord', 'docker', 'gemini', 'github', 'gitlab', 'google',
+        'linear', 'meta', 'microsoft', 'notion', 'openai', 'slack', 'stripe',
+        'supabase', 'vercel', 'windsurf'
+    ]);
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Tenancy
 -- ---------------------------------------------------------------------------
 
 create table public.organizations (
     id          uuid primary key default gen_random_uuid(),
-    slug        text not null unique check (slug ~ '^[a-z0-9][a-z0-9-]{1,62}$'),
+    slug        text not null unique check (slug ~ '^[a-z0-9][a-z0-9-]{1,62}$')
+                check (not private.is_reserved_slug(slug)),
     name        text not null check (char_length(name) between 1 and 120),
     created_at  timestamptz not null default now()
 );
@@ -59,6 +81,9 @@ declare
 begin
     if auth.uid() is null then
         raise exception 'authentication required' using errcode = '42501';
+    end if;
+    if private.is_reserved_slug(p_slug) then
+        raise exception 'the slug "%" is reserved', p_slug using errcode = '23514';
     end if;
     insert into public.organizations (name, slug)
     values (p_name, p_slug)
@@ -258,7 +283,8 @@ create trigger gateway_receipts_no_truncate
 
 create table public.trust_centers (
     organization_id  uuid primary key references public.organizations (id) on delete cascade,
-    slug             text not null unique check (slug ~ '^[a-z0-9][a-z0-9-]{1,62}$'),
+    slug             text not null unique check (slug ~ '^[a-z0-9][a-z0-9-]{1,62}$')
+                     check (not private.is_reserved_slug(slug)),
     display_name     text not null check (char_length(display_name) between 1 and 120),
     description      text,
     published        boolean not null default false,
@@ -302,9 +328,13 @@ create policy members_admin on public.organization_members for all to authentica
 
 create policy identities_read on public.gateway_identities for select to authenticated
     using (private.has_role(organization_id, array['owner', 'admin', 'member']));
-create policy identities_manage on public.gateway_identities for all to authenticated
-    using (private.has_role(organization_id, array['owner', 'admin']))
+-- A key record is evidence for old receipts: users add keys and revoke them,
+-- once. Nothing deletes or revives one. Rotation is the service_role's job.
+create policy identities_insert on public.gateway_identities for insert to authenticated
     with check (private.has_role(organization_id, array['owner', 'admin']));
+create policy identities_revoke on public.gateway_identities for update to authenticated
+    using (revoked_at is null and private.has_role(organization_id, array['owner', 'admin']))
+    with check (revoked_at is not null and private.has_role(organization_id, array['owner', 'admin']));
 
 create policy tokens_manage on public.api_tokens for all to authenticated
     using (private.has_role(organization_id, array['owner', 'admin']))
@@ -367,9 +397,12 @@ to authenticated;
 
 grant update, delete on public.organizations to authenticated;
 grant insert, update, delete on
-    public.organization_members, public.gateway_identities,
-    public.api_tokens, public.repositories, public.trust_centers
+    public.organization_members, public.api_tokens, public.repositories,
+    public.trust_centers
 to authenticated;
+-- Only the columns revocation touches can change at all.
+grant insert on public.gateway_identities to authenticated;
+grant update (status, revoked_at, accept_until) on public.gateway_identities to authenticated;
 
 grant all on
     public.organizations, public.organization_members, public.gateway_identities,

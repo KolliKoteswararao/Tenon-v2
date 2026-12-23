@@ -24,7 +24,7 @@ use crate::limit::{Limits, RateLimiter};
 use crate::{analyze, attest, directory, ingest, scan, simulate};
 
 /// Where the web app runs in development.
-pub const DEFAULT_ORIGINS: [&str; 2] = ["http://127.0.0.1:3000", "http://localhost:3000"];
+pub const DEFAULT_ORIGINS: [&str; 2] = ["http://127.0.0.1:4311", "http://localhost:4311"];
 
 pub struct Settings {
     pub github: GitHub,

@@ -1,6 +1,6 @@
-//! The 25 rules: metadata and the wording shown to people.
+//! The rules: metadata and the wording shown to people.
 
-use crate::finding::Severity::{self, Critical, High, Low, Medium};
+use crate::finding::Severity::{self, Critical, High, Info, Low, Medium};
 
 #[derive(Debug)]
 pub struct Rule {
@@ -162,6 +162,20 @@ rules![
             "Repository is read or leaked",
             "Secret is copied out",
             "Attacker authenticates as the service"
+        ]
+    ),
+    (
+        "TENON-SECRET-03",
+        Info,
+        ["MCP01"],
+        "Supabase public anon key",
+        "A Supabase `anon` key is in the repository. Supabase publishes it to every browser by design.",
+        "Nothing by itself: what it can reach is decided by your row level security policies.",
+        "No rotation needed. Check that row level security is on for every table, and never commit the service_role key.",
+        [
+            "Anyone can read the key",
+            "Requests run as the anon role",
+            "Row level security decides what they see"
         ]
     ),
     (

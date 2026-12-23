@@ -17,9 +17,31 @@ export function gradeColor(grade: string): string {
   return "#585A61";
 }
 
-/** `tenon | A+ 100/100`. `textLength` pins the layout whatever font renders it. */
-export function badgeSvg(grade: string, detail: string): string {
-  const value = `${grade} ${detail}`.trim();
+export interface BadgeScan {
+  grade: string;
+  score: number;
+  partial: boolean;
+  scanned_at: string;
+  findings: { severity: string }[];
+}
+
+/**
+ * What a stored scan supports saying: a static pass on a date. "No findings" is
+ * not a certificate, so a clean scan is never shown as a grade.
+ */
+export function badgeValue(scan: BadgeScan): { value: string; color: string } {
+  const clean = scan.findings.every((f) => f.severity === "info");
+  const parts = [
+    clean ? "Static · 0 findings" : `${scan.grade} ${scan.score}/100`,
+    scan.scanned_at.slice(0, 10),
+    ...(scan.partial ? ["partial"] : []),
+  ];
+  const color = !clean ? gradeColor(scan.grade) : gradeColor(scan.partial ? "C" : "A");
+  return { value: parts.join(" · "), color };
+}
+
+/** `textLength` pins the layout whatever font renders it. */
+export function badgeSvg(value: string, color: string = gradeColor("?")): string {
   const left = 52;
   const valueWidth = value.length * 7;
   const right = valueWidth + 18;
@@ -28,8 +50,8 @@ export function badgeSvg(grade: string, detail: string): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="22" role="img" aria-label="${label}">
 <title>${label}</title>
 <rect width="${width}" height="22" rx="3" fill="#16171A"/>
-<rect x="${left}" width="${right}" height="22" rx="3" fill="${gradeColor(grade)}"/>
-<rect x="${left}" width="4" height="22" fill="${gradeColor(grade)}"/>
+<rect x="${left}" width="${right}" height="22" rx="3" fill="${color}"/>
+<rect x="${left}" width="4" height="22" fill="${color}"/>
 <g fill="#FFFFFF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">
 <text x="9" y="15" textLength="34">tenon</text>
 <text x="${left + 9}" y="15" textLength="${valueWidth}" lengthAdjust="spacingAndGlyphs">${escape(value)}</text>

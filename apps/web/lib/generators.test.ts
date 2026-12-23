@@ -13,7 +13,7 @@ import {
 } from "./generators.ts";
 
 test("the badge names the grade and escapes its text", () => {
-  const svg = badgeSvg("A+", "100/100 <x>");
+  const svg = badgeSvg("A+ 100/100 <x>");
   assert.match(svg, /^<svg /);
   assert.match(svg, /aria-label="tenon: A\+ 100\/100 &lt;x&gt;"/);
   assert.ok(!svg.includes("<x>"));
@@ -48,7 +48,7 @@ test("the other files are consistent with the form", () => {
   assert.match(clientOnlyPolicy("enforce"), /mode = "enforce"/);
   assert.match(workflowYaml("https://example.com/tenon.git"), /cargo install --locked --git https:\/\/example\.com\/tenon\.git tenon-cli/);
   assert.equal(
-    badgeMarkdown("http://127.0.0.1:3000", "octo", "hello"),
-    "[![Tenon grade](http://127.0.0.1:3000/api/badge/octo/hello)](http://127.0.0.1:3000/scan/octo/hello)",
+    badgeMarkdown("http://127.0.0.1:4311", "octo", "hello"),
+    "[![Tenon grade](http://127.0.0.1:4311/api/badge/octo/hello)](http://127.0.0.1:4311/scan/octo/hello)",
   );
 });

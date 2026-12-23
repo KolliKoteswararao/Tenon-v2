@@ -53,10 +53,10 @@ idea. That question goes to a person (`HOLD`).
 | Signing a 4 KB request | 0.05 ms | 0.1 ms |
 | Writing the signed receipt to SQLite, with fsync | 1.5 ms | 2.9 ms |
 
-The project's target is under 2 ms of overhead. The pure checks meet it at the
-median; an allowed, path-bearing call including its durable receipt does not
-(about 2.6 ms median here). Path resolution and fsync are filesystem costs and
-differ by platform. No step calls a model or the network.
+In short: about 1.1 ms for the policy check, and about 2.6 ms end to end for an
+allowed, path-bearing call including its signed receipt in SQLite. Path
+resolution and fsync are filesystem costs and differ by platform. No step calls
+a model or the network.
 
 ## (c) Scoped taint and the parallel TOCTOU barrier
 
@@ -150,9 +150,15 @@ it. The check protects against web pages, not against local programs.
   only your user can read, and refuses foreign web origins. Anything running as
   your user can read that file, so an agent with an unrestricted shell outside
   the proxy could still approve itself.
-- **The web dashboard is not yet connected.** The bridge now expects the secret
-  and the origin `http://127.0.0.1:4311` (or `TENON_DASHBOARD_ORIGIN`). The
-  dashboard in `apps/web` sends neither yet.
+- **The local web app can hand out that secret.** In `local` mode,
+  `POST /api/bridge/token` on port 4311 returns `.tenon/bridge.token` (or
+  `TENON_BRIDGE_TOKEN_FILE`) to a same-origin request from a loopback page, and
+  only when the proxy on 8789 proves it holds the same secret. Those checks stop
+  web pages and tools that can only fetch a URL. They do not stop a local program
+  that writes its own headers, including one run by **another user of the same
+  machine**, or one that may reach the network but not read your files. While
+  the web app runs, the owner-only file does not protect the secret from them.
+  Do not run it on a shared machine.
 
 **Scale**
 
@@ -179,19 +185,37 @@ it. The check protects against web pages, not against local programs.
   read at most 150 files of 1 MB each and 20 MB in all. A report is marked
   partial when an eligible file is skipped for any of these limits or is not
   UTF-8.
+- **Supabase `anon` keys are reported as information only.** A JWT whose claims
+  say `role: anon` and `iss: supabase` costs nothing. Whether that key is safe
+  depends on row level security, which the scanner does not check.
 - **Local checks are taken at their word.** A containment check, a path
   validator or a credential check near a call silences the finding, whether or
   not it is correct.
 - **A good grade is not an audit.** It says the rules found nothing.
 
-**Local web platform**
+**Web platform**
 
 - The worker has no user accounts. One `TENON_OPERATOR_TOKEN` reads results not
   confirmed public and, on a network address with `GITHUB_TOKEN` set, is needed
   to scan; the worker will not start there without it. On loopback, any local
   program can scan what `GITHUB_TOKEN` can read.
 - The web app does not send the operator token, so it cannot reopen a private
-  repository's stored result.
+  repository's stored result, and it cannot scan on a networked worker that has
+  `GITHUB_TOKEN` set.
+- A hosted build (`NEXT_PUBLIC_TENON_MODE=hosted`) has no live telemetry,
+  approvals or config inventory. Its worker is shared by every visitor.
+- The Content Security Policy allows inline scripts (Next.js needs them without a
+  per-request nonce). It limits where a page may connect and who may frame it; it
+  is not a defence against injected script. A GitHub token typed into the site
+  stays in `sessionStorage` until the tab closes.
+- The badge is a dated static result. It does not expire and is not refreshed
+  when the repository changes.
+- Supabase has no writer in v1: nothing creates organizations or records scans,
+  and the key registry is hidden unless `NEXT_PUBLIC_TENON_SUPABASE_WRITER=1`.
+  Trust page slugs for Tenon and well known brands are reserved, but names are
+  not verified against domain ownership. Users can add and revoke key records
+  but not delete or revive them; deleting an organization still removes them,
+  and a revoked public key can be added again under another client id.
 - Request limits are per peer address. Behind a reverse proxy every caller
   shares one. The worker does not terminate TLS.
 - Completed scans, including code snippets from private repositories, are stored
@@ -201,3 +225,53 @@ it. The check protects against web pages, not against local programs.
   handshake run inside your worker.
 - Slack and Discord support sends a test message only; no alerts are sent
   automatically.
+
+## (f) Fixed after the 2026-12-23 audit
+
+The audit's findings (C critical, H high, M medium) and where they stand. Each
+line is what the code does now; the limits above still apply.
+
+**Batch 1: gateway**
+
+- C1 An argument named `query` no longer turns a shell or network tool into a
+  read; only tools listed in `[sql] tools` are SQL tools.
+- H1 A `tools/call` without an id is dropped unless it is a notification.
+- H2, H3 Path checks cover every non-content argument, spaces or not; writes to
+  the gateway's and agent's control files and reads of more credential files are
+  refused. Lookalike spellings are folded before matching.
+- H4 Network paths are refused before the filesystem is touched.
+- H5 A tainted session judges scheme-less destinations as hosts.
+- H6 The bridge requires a per-run secret, relays prove they hold it, and port
+  3000 is no longer trusted.
+- H8 SQL allows only listed pure functions and refuses `U&` identifiers.
+- M1, M5, M6, M7, M8 Redaction skips only typed media blocks; hidden characters
+  are shown in approval diffs; expired shield sessions renew; a relay takes over
+  a dead bridge; server instructions and prompts are pinned.
+- Taint is shared between proxies of one workspace.
+
+**Batch 2: scanner and worker**
+
+- C2 Private results need the operator token, and a networked worker with
+  `GITHUB_TOKEN` will not start without one.
+- C3, M3 Lexer and rule bypasses closed and the known false positives removed;
+  a critical finding caps the grade.
+- H9 Scan concurrency, size and rate limits; simulated receipts are not stored.
+- M2, M4 More credential formats are redacted; any skipped file marks a report
+  partial.
+- Internal errors are no longer returned to clients.
+
+**Batch 3: web, database, packaging**
+
+- Supabase public `anon` keys are information, not a critical secret.
+- H7 Security headers and CSP on every response; `X-Powered-By` removed.
+- H6 The dashboard authenticates to the bridge, on port 4311.
+- H10 Separate `local` and `hosted` builds; hosted never falls back to the
+  visitor's loopback, and `/api/inventory` and the bridge routes return 404.
+- M9 Sign-in scope is described honestly; a rejected stored token is cleared.
+- M10, M11 The unwritable key registry is hidden; "Verified" needs a live
+  attestation; brand slugs are reserved.
+- M12 Key records allow insert and one-way revocation only.
+- Badges say "Static · 0 findings" with a date, and `partial` when it applies.
+- A stalled or dropped scan stream ends with a readable message.
+- Actions and base images are pinned by digest; CI builds both images.
+

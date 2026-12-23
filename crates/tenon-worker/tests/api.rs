@@ -9,7 +9,7 @@ use tenon_protocol::receipt::verify_chain;
 use tenon_worker::github::GitHub;
 use tenon_worker::{AppState, DEFAULT_ORIGINS, Limits, Settings, app};
 
-const ORIGIN: &str = "http://127.0.0.1:3000";
+const ORIGIN: &str = "http://127.0.0.1:4311";
 const AGENT_CONFIG: &str = include_str!("../../../tests/fixtures/agent-config/.mcp.json");
 
 struct Worker {
@@ -143,7 +143,7 @@ async fn foreign_hosts_and_origins_are_refused() {
 #[tokio::test]
 async fn preflight_passes_for_both_local_web_origins_on_every_post_route() {
     let worker = worker().await;
-    for origin in ["http://127.0.0.1:3000", "http://localhost:3000"] {
+    for origin in ["http://127.0.0.1:4311", "http://localhost:4311"] {
         for path in ["/v1/scan/stream", "/v1/analyze/config", "/v1/simulate"] {
             let response = worker
                 .client

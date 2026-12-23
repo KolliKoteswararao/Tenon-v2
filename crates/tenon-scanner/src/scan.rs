@@ -209,7 +209,7 @@ fn scan_file(file: &SourceFile, out: &mut Collected) {
     let lines = Lines::new(raw);
     let mut hits: Vec<Hit> = secrets::tokens(raw)
         .into_iter()
-        .map(|at| Hit::new("TENON-SECRET-01", at))
+        .map(|(rule, at)| Hit::new(rule, at))
         .collect();
 
     // The view in which comments cannot match.

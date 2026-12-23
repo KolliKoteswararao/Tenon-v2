@@ -1,6 +1,6 @@
 // The shapes tenon-worker returns.
 
-export type Severity = "critical" | "high" | "medium" | "low";
+export type Severity = "critical" | "high" | "medium" | "low" | "info";
 
 export interface Finding {
   rule_id: string;

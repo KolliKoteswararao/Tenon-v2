@@ -3,7 +3,7 @@
 You are building **Tenon**, a deterministic (zero-AI in the hot path) dual-sided MCP & AI Agent security platform: Static OWASP Scanner + Client Proxy (`tenon proxy`) + Server Shield (`tenon shield`) + Human-Crafted Interactive Web Platform (`apps/web`).
 
 ## Hard Rules (Never Violate)
-1. **Zero AI in the Security Path:** All static scanning, 3-Way Handshake verification, schema hashing, taint tracking, path sandboxing, and SQL AST parsing MUST be 100% deterministic Rust (<2 ms overhead, $0 token cost).
+1. **Zero AI in the Security Path:** All static scanning, 3-Way Handshake verification, schema hashing, taint tracking, path sandboxing, and SQL AST parsing MUST be 100% deterministic Rust (~1.1 ms policy check / ~2.6 ms end-to-end with a signed SQLite receipt, $0 token cost).
 2. **Zero False-Positive Slop in `tenon-scanner`:**
    - Always run code-sink rules (`eval`, `exec`, `spawn`, `subprocess`, `open`) against a line-preserving lexical sanitizer that blanks comments, string literals, and JS `/regex/` literals. Never flag regex definitions or comments as RCE.
    - Ignore non-production directories (`tests/`, `__tests__/`, `fixtures/`, `examples/`, `docs/`, `eval/`, `evals/`, `*-eval/`, `cases/`, `benchmarks/`, `*.test.*`, `*.spec.*`, `check.cjs`) from scoring.

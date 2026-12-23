@@ -21,6 +21,9 @@ export interface Connection {
 
 const MAX_PAGES = 5;
 
+/** GitHub refused the token itself: a stored one is worthless from now on. */
+export class BadCredentialError extends Error {}
+
 async function get<T>(path: string, token: string | null): Promise<T> {
   const headers: Record<string, string> = { accept: "application/vnd.github+json" };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -32,7 +35,9 @@ async function get<T>(path: string, token: string | null): Promise<T> {
   }
   if (response.ok) return (await response.json()) as T;
   const body = (await response.json().catch(() => null)) as { message?: string } | null;
-  if (response.status === 401) throw new Error("GitHub rejected this token (401). Create a new one.");
+  if (response.status === 401) {
+    throw new BadCredentialError("GitHub rejected this token (401). Sign in again or create a new one.");
+  }
   if (response.status === 404) throw new Error("GitHub has no user with that name (404).");
   if (response.headers.get("x-ratelimit-remaining") === "0") {
     const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;

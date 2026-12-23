@@ -41,7 +41,7 @@ pub(crate) fn row(payload: &Payload) -> Value {
         "partial": report.partial,
         "files_scanned": report.files_scanned,
         "total_repo_files": payload.total_repo_files,
-        "findings": report.findings.len(),
+        "findings": report.findings.iter().filter(|f| f.severity != Severity::Info).count(),
         "critical": of(Severity::Critical),
         "high": of(Severity::High),
     })

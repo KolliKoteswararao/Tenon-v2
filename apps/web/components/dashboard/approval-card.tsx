@@ -9,14 +9,14 @@ import { BRIDGE } from "./use-gateway";
 type Choice = "approve_once" | "kill_session";
 
 /** One held call: what is asked, what each answer does, and the whole change. */
-export function ApprovalCard({ hold }: { hold: HoldEvent }) {
+export function ApprovalCard({ hold, token }: { hold: HoldEvent; token: string }) {
   const [sending, setSending] = useState<Choice | null>(null);
   const answer = async (action: Choice) => {
     setSending(action);
     try {
       const response = await fetch(`${BRIDGE}/decisions/${encodeURIComponent(hold.request_id)}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ action }),
       });
       if (response.ok) {

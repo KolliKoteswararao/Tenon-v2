@@ -7,6 +7,8 @@ node_modules/
 .env
 .env.*
 !.env.example
+# Holds client public keys and your upstream address.
+deploy/shield.toml
 
 # Local databases
 *.db*

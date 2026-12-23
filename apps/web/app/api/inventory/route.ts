@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { HOSTED } from "@/lib/config";
 import { inventory, type ServerEntry } from "@/lib/inventory";
 import { isLocalRequest } from "@/lib/local-request";
 
@@ -23,7 +24,8 @@ function locations(): [label: string, file: string][] {
 
 /** Reads this machine's client configs, only when a local page asks. */
 export async function POST(request: Request) {
-  if (!isLocalRequest(request.headers) || process.env.VERCEL) {
+  if (HOSTED) return new Response(null, { status: 404 });
+  if (!isLocalRequest(request.headers)) {
     return Response.json(
       { error: "Local configs can only be read by the web app running on your own machine." },
       { status: 403 },

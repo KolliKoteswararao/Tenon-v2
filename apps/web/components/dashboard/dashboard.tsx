@@ -12,13 +12,16 @@ type Id = "live" | "inventory" | "keys" | "alerts";
 
 const LINK: Record<Link, [label: string, dot: string]> = {
   looking: ["Looking for a local proxy", "border border-muted"],
+  hosted: ["Hosted: telemetry is local", "border border-muted"],
   live: ["Live on ws://127.0.0.1:8789/ws", "bg-clean"],
+  locked: ["Proxy running, token needed", "bg-tainted"],
   offline: ["Offline", "border border-muted"],
 };
 
 export function Dashboard() {
   // Held here so switching tabs never drops the socket or a pending approval.
-  const { link, state } = useGateway();
+  const bridge = useGateway();
+  const { link, state } = bridge;
   const [tab, setTab] = useState<Id>("live");
   const [label, dot] = LINK[link];
   const servers = [...new Set(state.sessions.map((s) => s.server))];
@@ -51,7 +54,7 @@ export function Dashboard() {
         aria-labelledby={`dashboard-tab-${tab}`}
         className="pt-6"
       >
-        {tab === "live" && <Live link={link} state={state} />}
+        {tab === "live" && <Live {...bridge} />}
         <div hidden={tab !== "inventory"}>
           <Inventory seen={servers} />
         </div>
