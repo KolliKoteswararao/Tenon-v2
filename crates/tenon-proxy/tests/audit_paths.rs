@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tenon_protocol::store::Scope;
 use tenon_protocol::taint::TaintState;
-use tenon_proxy::paths::Sandbox;
+use tenon_proxy::paths::{PathViolation, Sandbox};
 use tenon_proxy::policy::{Verdict, judge, judge_call, may_send};
 
 fn sandbox() -> (tempfile::TempDir, Sandbox) {
@@ -155,6 +155,57 @@ fn network_paths_are_refused_without_touching_the_network() {
         assert!(sandbox.check(path).is_err(), "{path}");
     }
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+// H4 again: a URL parser folds extra slashes away, so on Linux a share written
+// `file:////host/share` came out as the local folder `/host/share`.
+#[test]
+fn a_file_url_naming_a_host_is_refused_however_it_is_written() {
+    let (_dir, sandbox) = sandbox();
+    for path in [
+        "file:////10.255.255.1/share/x",
+        "file://///10.255.255.1/share/x",
+        "file://////////10.255.255.1/share/x",
+        r"file://\\10.255.255.1\share",
+        r"file://\10.255.255.1\share",
+        r"file:\\10.255.255.1\share",
+        r"file:\\\\10.255.255.1\share",
+        r"file:\//10.255.255.1/share",
+        r"file:/\10.255.255.1/share",
+        "file://10.255.255.1/share",
+        "file:/\\/10.255.255.1/share",
+        "FILE:////server/share",
+        "File://Server/share",
+        "file:///%2F10.255.255.1/share",
+        "file:///%5C%5C10.255.255.1/share",
+        "file:%2F%2F%2F%2F10.255.255.1/share",
+        "file:///.//10.255.255.1/share",
+        "file:///./%2e//10.255.255.1/share",
+        "file:/\t///10.255.255.1/share",
+        "fi\nle:////10.255.255.1/share",
+        "  file:////10.255.255.1/share",
+        "file://localhost//10.255.255.1/share",
+        "file://localhost.evil.example/share",
+    ] {
+        assert!(
+            matches!(sandbox.check(path), Err(PathViolation::Network(_))),
+            "{path:?}: {:?}",
+            sandbox.check(path)
+        );
+    }
+}
+
+#[test]
+fn a_local_file_url_still_resolves() {
+    let (dir, sandbox) = sandbox();
+    let url = url::Url::from_file_path(dir.path().join("notes.txt")).unwrap();
+    // `file:///tmp/...` on Unix, `file:///C:/...` on Windows.
+    assert!(url.as_str().starts_with("file:///"), "{url}");
+    let localhost = url.as_str().replacen("file://", "file://localhost", 1);
+    for path in [url.as_str(), localhost.as_str()] {
+        let resolved = sandbox.check(path).expect(path);
+        assert!(resolved.inside_workspace, "{path}");
+    }
 }
 
 // H5

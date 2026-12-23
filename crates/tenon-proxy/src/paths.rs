@@ -125,6 +125,53 @@ fn is_network(path: &str) -> bool {
     !verbatim_drive
 }
 
+/// Whether a `file:` URL names another machine, read from its text. A URL
+/// parser folds extra slashes away, so `file:////host/share` comes out as the
+/// local folder `/host/share` on Unix, while a server that reads it differently
+/// opens the share.
+fn file_url_is_network(raw: &str) -> bool {
+    // URL parsers drop surrounding spaces and control characters, and tabs and
+    // line breaks anywhere.
+    let text: String = raw
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let text = text.to_ascii_lowercase();
+    let Some(rest) = text.strip_prefix("file:") else {
+        return false;
+    };
+    let rest = rest.replace("%2f", "/").replace("%5c", "\\");
+    let after = rest.trim_start_matches(['/', '\\']);
+    let leading = &rest[..rest.len() - after.len()];
+    let after = after.replace('\\', "/");
+    // `file://C:/x` is a drive, not a host.
+    let drive =
+        matches!(after.as_bytes(), [letter, b':' | b'|', ..] if letter.is_ascii_alphabetic());
+    // Some readers take a run holding a backslash for the start of a share.
+    if leading.len() >= 2 && leading.contains('\\') && !drive {
+        return true;
+    }
+    let mut path = match leading.len() {
+        // `file:x`, `file:/x` and `file:///x` are local.
+        0 | 1 | 3 => after.as_str(),
+        2 if drive => return false,
+        2 => {
+            let (host, path) = after.split_once('/').unwrap_or((after.as_str(), ""));
+            if !matches!(host, "" | "localhost") {
+                return true;
+            }
+            path
+        }
+        _ => return true,
+    };
+    // `.` segments are dropped, which can leave `//host` behind them.
+    while let Some(shorter) = ["./", "%2e/"].iter().find_map(|d| path.strip_prefix(d)) {
+        path = shorter;
+    }
+    path.starts_with('/')
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -206,7 +253,7 @@ impl Sandbox {
         if climbs(raw) {
             return Err(PathViolation::Traversal(raw.to_string()));
         }
-        if is_network(raw) {
+        if is_network(raw) || file_url_is_network(raw) {
             return Err(PathViolation::Network(raw.to_string()));
         }
         let decoded = if raw
