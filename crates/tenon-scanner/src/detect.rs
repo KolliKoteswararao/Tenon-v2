@@ -54,6 +54,7 @@ re!(
     PY_RESPONSE,
     r"\b(\w+)\s*=\s*(?:await\s+)?(?:requests|httpx|client|session)\.(?:get|post)\s*\("
 );
+re!(TEXT_ATTRIBUTE, r"\b(\w+)\.text\b");
 re!(LOCAL_URL, r"127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0");
 
 re!(
@@ -269,11 +270,12 @@ fn poisoning(s: &Source, hits: &mut Vec<Hit>) {
                 if local {
                     continue;
                 }
-                let used = Regex::new(&format!(r"\b{}\.text\b", name.as_str()))
-                    .ok()
-                    .and_then(|r| r.find_at(&s.code, whole.end()));
+                let used = TEXT_ATTRIBUTE
+                    .captures_iter(&s.code[whole.end()..])
+                    .find(|c| &c[1] == name.as_str())
+                    .and_then(|c| c.get(0));
                 if let Some(used) = used {
-                    hits.push(Hit::new("TENON-POISON-03", used.start()));
+                    hits.push(Hit::new("TENON-POISON-03", whole.end() + used.start()));
                 }
             }
         }

@@ -1911,6 +1911,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenon-worker"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tenon-protocol",
+ "tenon-proxy",
+ "tenon-scanner",
+ "tenon-shield",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"

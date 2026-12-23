@@ -76,6 +76,12 @@ fn poison_03_raw_remote_text_to_model() {
         &py("r = requests.get(url)\nreturn r.text"),
     );
     silent("TENON-POISON-03", "src/a.ts", body);
+    // Only the text of the response that was fetched counts.
+    silent(
+        "TENON-POISON-03",
+        "s.py",
+        &py("r = requests.get(url)\nreturn other.text + r.texture + rr.text"),
+    );
     silent(
         "TENON-POISON-03",
         "src/a.ts",

@@ -1,0 +1,362 @@
+//! Zero-clone fetching: one recursive tree listing, then only the files worth
+//! scanning, a few at a time. Any failed download fails the whole fetch, so a
+//! report never silently covers less than it says.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures_util::{StreamExt, TryStreamExt, stream};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, RETRY_AFTER};
+use reqwest::{Response, StatusCode};
+use serde::Deserialize;
+use tenon_scanner::{SourceFile, paths};
+use url::Url;
+
+use crate::repo::RepoRef;
+
+pub const MAX_FILES: usize = 150;
+const CONCURRENCY: usize = 8;
+/// The scanner does not read anything larger.
+const MAX_FILE_BYTES: u64 = 1_000_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GitHubError {
+    #[error(
+        "GitHub returned 404 for {0}: it does not exist, or it is private and GITHUB_TOKEN cannot read it"
+    )]
+    NotFound(String),
+    #[error("GitHub rate limit reached (HTTP {status}): {message}. {advice}")]
+    RateLimited {
+        status: u16,
+        message: String,
+        reset_epoch_s: Option<u64>,
+        advice: &'static str,
+    },
+    #[error("GitHub refused the request (HTTP {status}): {message}")]
+    Refused { status: u16, message: String },
+    #[error("could not reach GitHub: {0}")]
+    Network(String),
+}
+
+impl GitHubError {
+    /// The status to answer with: GitHub's own, where it sent one.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::NotFound(_) => 404,
+            Self::RateLimited { status, .. } | Self::Refused { status, .. } => *status,
+            Self::Network(_) => 502,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "github_not_found",
+            Self::RateLimited { .. } => "github_rate_limited",
+            Self::Refused { status: 401, .. } => "github_bad_token",
+            Self::Refused { status: 403, .. } => "github_forbidden",
+            Self::Refused { .. } => "github_error",
+            Self::Network(_) => "github_unreachable",
+        }
+    }
+
+    pub fn reset_epoch_s(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { reset_epoch_s, .. } => *reset_epoch_s,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Progress {
+    Listing,
+    Downloading { done: usize, total: usize },
+}
+
+#[derive(Debug)]
+pub struct Snapshot {
+    pub files: Vec<SourceFile>,
+    /// Every file in the repository, scannable or not.
+    pub total_repo_files: usize,
+    /// Production files the scanner could read, before the cap.
+    pub eligible_files: usize,
+    pub non_production_files: usize,
+    pub oversized: Vec<String>,
+    /// GitHub cut its own listing short.
+    pub tree_truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tree {
+    tree: Vec<Entry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Entry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    mode: String,
+    sha: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Lower is fetched first.
+fn tier(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let name = paths::file_name(&lower);
+    let agent_dir = lower
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|d| d == ".claude" || d == ".cursor");
+    if agent_dir
+        || (name.contains("mcp") && name.ends_with(".json"))
+        || matches!(name, "tenon.toml" | "package.json" | "pyproject.toml")
+    {
+        1
+    } else if ["mcp", "server", "tool", "hook", "agent"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        2
+    } else {
+        3
+    }
+}
+
+fn header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.parse().ok()
+}
+
+pub struct GitHub {
+    client: reqwest::Client,
+    api: Url,
+    raw: Url,
+    token: Option<String>,
+}
+
+impl GitHub {
+    pub fn new(token: Option<String>) -> Result<Self, GitHubError> {
+        Self::with_bases(
+            "https://api.github.com",
+            "https://raw.githubusercontent.com",
+            token,
+        )
+    }
+
+    pub fn with_bases(api: &str, raw: &str, token: Option<String>) -> Result<Self, GitHubError> {
+        let network = |e: &dyn std::fmt::Display| GitHubError::Network(e.to_string());
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .user_agent("tenon-worker")
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| network(&e))?,
+            api: Url::parse(api).map_err(|e| network(&e))?,
+            raw: Url::parse(raw).map_err(|e| network(&e))?,
+            token: token.filter(|t| !t.trim().is_empty()),
+        })
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn url<'a>(base: &Url, segments: impl IntoIterator<Item = &'a str>) -> Url {
+        let mut url = base.clone();
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty().extend(segments);
+        }
+        url
+    }
+
+    async fn get(&self, url: Url, accept: &str, what: &str) -> Result<Response, GitHubError> {
+        let mut request = self.client.get(url).header(ACCEPT, accept);
+        if let Some(token) = &self.token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(self.failure(response, what).await)
+    }
+
+    async fn failure(&self, response: Response, what: &str) -> GitHubError {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_string());
+        let message: String = message.chars().take(300).collect();
+        let limited = status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && (header(&headers, "x-ratelimit-remaining") == Some(0)
+                    || headers.contains_key(RETRY_AFTER)
+                    || message.to_ascii_lowercase().contains("rate limit")));
+        if limited {
+            return GitHubError::RateLimited {
+                status: status.as_u16(),
+                message,
+                reset_epoch_s: header(&headers, "x-ratelimit-reset"),
+                advice: if self.token.is_some() {
+                    "Wait for the limit to reset"
+                } else {
+                    "Set GITHUB_TOKEN to raise the limit from 60 to 5000 requests an hour"
+                },
+            };
+        }
+        if status == StatusCode::NOT_FOUND {
+            return GitHubError::NotFound(what.to_string());
+        }
+        GitHubError::Refused {
+            status: status.as_u16(),
+            message,
+        }
+    }
+
+    async fn tree(&self, target: &RepoRef, what: &str) -> Result<Tree, GitHubError> {
+        let git_ref = target.git_ref.as_deref().unwrap_or("HEAD");
+        let mut url = Self::url(
+            &self.api,
+            [
+                "repos",
+                &target.owner,
+                &target.repo,
+                "git",
+                "trees",
+                git_ref,
+            ],
+        );
+        url.set_query(Some("recursive=1"));
+        let response = self.get(url, "application/vnd.github+json", what).await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        serde_json::from_slice(&body)
+            .map_err(|e| GitHubError::Network(format!("unreadable tree listing: {e}")))
+    }
+
+    /// With a token, blobs by hash (consistent, and works for private
+    /// repositories). Without one, the raw host, which does not spend the
+    /// 60 requests an hour an anonymous API caller gets.
+    async fn download(
+        &self,
+        target: &RepoRef,
+        entry: &Entry,
+        what: &str,
+    ) -> Result<Option<SourceFile>, GitHubError> {
+        let url = if self.token.is_some() {
+            Self::url(
+                &self.api,
+                [
+                    "repos",
+                    &target.owner,
+                    &target.repo,
+                    "git",
+                    "blobs",
+                    &entry.sha,
+                ],
+            )
+        } else {
+            let git_ref = target.git_ref.as_deref().unwrap_or("HEAD");
+            Self::url(
+                &self.raw,
+                [target.owner.as_str(), &target.repo, git_ref]
+                    .into_iter()
+                    .chain(entry.path.split('/')),
+            )
+        };
+        let what = format!("{what}: {}", entry.path);
+        let response = self
+            .get(url, "application/vnd.github.raw+json", &what)
+            .await?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| GitHubError::Network(e.without_url().to_string()))?;
+        // Binary files are not reviewed code.
+        Ok(String::from_utf8(bytes.into())
+            .ok()
+            .map(|text| SourceFile::new(entry.path.clone(), text)))
+    }
+
+    pub async fn fetch(
+        &self,
+        target: &RepoRef,
+        progress: &(dyn Fn(Progress) + Send + Sync),
+    ) -> Result<Snapshot, GitHubError> {
+        let mut what = format!("{}/{}", target.owner, target.repo);
+        if let Some(git_ref) = &target.git_ref {
+            what.push_str(&format!(" at `{git_ref}`"));
+        }
+        progress(Progress::Listing);
+        let tree = self.tree(target, &what).await?;
+        let tree_truncated = tree.truncated;
+
+        let (mut total, mut non_production) = (0, 0);
+        let mut oversized = Vec::new();
+        let mut chosen = Vec::new();
+        for entry in tree.tree {
+            if entry.kind != "blob" {
+                continue;
+            }
+            total += 1;
+            // Mode 120000 is a symbolic link: its content is only a path.
+            if entry.mode == "120000"
+                || paths::is_dependency(&entry.path)
+                || !paths::is_scannable(&entry.path)
+            {
+                continue;
+            }
+            if paths::is_non_production(&entry.path) {
+                non_production += 1;
+            } else if entry.size > MAX_FILE_BYTES {
+                oversized.push(entry.path.clone());
+            } else {
+                chosen.push(entry);
+            }
+        }
+        let eligible = chosen.len();
+        // Within a tier, files nearer the root first.
+        chosen.sort_by_cached_key(|e| (tier(&e.path), e.path.matches('/').count(), e.path.clone()));
+        chosen.truncate(MAX_FILES);
+
+        let wanted = chosen.len();
+        let done = AtomicUsize::new(0);
+        let files: Vec<Option<SourceFile>> = stream::iter(chosen)
+            .map(|entry: Entry| {
+                let (done, what) = (&done, &what);
+                async move {
+                    let file = self.download(target, &entry, what).await?;
+                    progress(Progress::Downloading {
+                        done: done.fetch_add(1, Ordering::Relaxed) + 1,
+                        total: wanted,
+                    });
+                    Ok::<_, GitHubError>(file)
+                }
+            })
+            .buffer_unordered(CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(Snapshot {
+            files: files.into_iter().flatten().collect(),
+            total_repo_files: total,
+            eligible_files: eligible,
+            non_production_files: non_production,
+            oversized,
+            tree_truncated,
+        })
+    }
+}

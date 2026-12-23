@@ -272,7 +272,11 @@ pub fn wrap(
     executable: &str,
     proxy_args: &[String],
 ) -> Result<(Value, Vec<String>), ConfigError> {
-    let mut json = read_json(path)?;
+    Ok(wrap_json(read_json(path)?, executable, proxy_args))
+}
+
+/// [`wrap`] for a configuration that is already in memory.
+pub fn wrap_json(mut json: Value, executable: &str, proxy_args: &[String]) -> (Value, Vec<String>) {
     let mut wrapped = Vec::new();
     for section in SECTIONS {
         let Some(entries) = json.get_mut(section).and_then(Value::as_object_mut) else {
@@ -306,5 +310,5 @@ pub fn wrap(
             wrapped.push(name.clone());
         }
     }
-    Ok((json, wrapped))
+    (json, wrapped)
 }
