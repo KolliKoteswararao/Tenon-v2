@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+# Later phases add their crates here as they are built; no placeholder crates.
+members = ["crates/tenon-protocol"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+ed25519-dalek = "3"
+getrandom = "0.4"
+hex = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

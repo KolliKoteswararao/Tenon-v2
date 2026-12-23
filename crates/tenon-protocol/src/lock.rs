@@ -1,0 +1,192 @@
+//! `mcp-lock.json`: one canonical SHA-256 per tool, plus per-field hashes so a
+//! drift report can say *what* changed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::canonical::{sha256_hex, to_canonical_string};
+
+pub const LOCKFILE_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    #[error("tool entry {0} is not an object with a non-empty string `name`")]
+    InvalidTool(usize),
+    #[error("tool `{0}` is declared more than once (shadowing)")]
+    DuplicateTool(String),
+    #[error("unsupported lockfile version {0}")]
+    UnsupportedVersion(u32),
+    #[error("lockfile I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("lockfile JSON is invalid: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLock {
+    /// Hash of the whole tool definition as the server sent it.
+    pub hash: String,
+    /// Hash of each top-level field of the definition.
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLock {
+    #[serde(rename = "lockfileVersion")]
+    pub version: u32,
+    pub tools: BTreeMap<String, ToolLock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolChange {
+    pub tool: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<ToolChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriftMode {
+    /// Any difference resets the session.
+    Strict,
+    /// Only new or changed tools are blocked.
+    Quarantine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriftVerdict {
+    Clean,
+    Quarantine(BTreeSet<String>),
+    Reset(LockDiff),
+}
+
+impl McpLock {
+    /// Builds a lock from the complete tool array of `tools/list` (all pages).
+    pub fn from_tools(tools: &[Value]) -> Result<Self, LockError> {
+        let mut locked = BTreeMap::new();
+        for (index, tool) in tools.iter().enumerate() {
+            let object = tool.as_object().ok_or(LockError::InvalidTool(index))?;
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or(LockError::InvalidTool(index))?;
+            let mut fields = BTreeMap::new();
+            for (field, value) in object {
+                fields.insert(
+                    field.clone(),
+                    sha256_hex(to_canonical_string(value)?.as_bytes()),
+                );
+            }
+            let entry = ToolLock {
+                hash: sha256_hex(to_canonical_string(tool)?.as_bytes()),
+                fields,
+            };
+            if locked.insert(name.to_string(), entry).is_some() {
+                return Err(LockError::DuplicateTool(name.to_string()));
+            }
+        }
+        Ok(Self {
+            version: LOCKFILE_VERSION,
+            tools: locked,
+        })
+    }
+
+    /// One hash over every tool hash; sent as `X-Tenon-Expected-Lock-Hash`.
+    pub fn lock_hash(&self) -> Result<String, LockError> {
+        let hashes: BTreeMap<&str, &str> = self
+            .tools
+            .iter()
+            .map(|(name, tool)| (name.as_str(), tool.hash.as_str()))
+            .collect();
+        Ok(sha256_hex(to_canonical_string(&hashes)?.as_bytes()))
+    }
+
+    /// What changed going from this (pinned) lock to `live`.
+    pub fn diff(&self, live: &Self) -> LockDiff {
+        let mut diff = LockDiff::default();
+        for (name, pinned) in &self.tools {
+            match live.tools.get(name) {
+                None => diff.removed.push(name.clone()),
+                Some(current) if current.hash != pinned.hash => {
+                    let names: BTreeSet<&String> =
+                        pinned.fields.keys().chain(current.fields.keys()).collect();
+                    diff.changed.push(ToolChange {
+                        tool: name.clone(),
+                        fields: names
+                            .into_iter()
+                            .filter(|f| pinned.fields.get(*f) != current.fields.get(*f))
+                            .cloned()
+                            .collect(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        diff.added = live
+            .tools
+            .keys()
+            .filter(|name| !self.tools.contains_key(*name))
+            .cloned()
+            .collect();
+        diff
+    }
+
+    /// Decides what to do about `live`. Used at handshake time and again on
+    /// every `notifications/tools/list_changed`.
+    pub fn evaluate(&self, live: &Self, mode: DriftMode) -> DriftVerdict {
+        let diff = self.diff(live);
+        if diff.is_empty() {
+            return DriftVerdict::Clean;
+        }
+        match mode {
+            DriftMode::Strict => DriftVerdict::Reset(diff),
+            DriftMode::Quarantine => {
+                let blocked: BTreeSet<String> = diff
+                    .added
+                    .into_iter()
+                    .chain(diff.changed.into_iter().map(|c| c.tool))
+                    .collect();
+                // Only removals: nothing callable differs from what was pinned.
+                if blocked.is_empty() {
+                    DriftVerdict::Clean
+                } else {
+                    DriftVerdict::Quarantine(blocked)
+                }
+            }
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, LockError> {
+        let lock: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if lock.version != LOCKFILE_VERSION {
+            return Err(LockError::UnsupportedVersion(lock.version));
+        }
+        Ok(lock)
+    }
+
+    /// Writes through a temporary file so a crash cannot leave a half lock.
+    pub fn save(&self, path: &Path) -> Result<(), LockError> {
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, json)?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    }
+}
+
+impl LockDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
