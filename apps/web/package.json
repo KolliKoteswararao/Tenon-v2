@@ -9,7 +9,7 @@
     "start": "next start -H 127.0.0.1 -p 3000",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test lib/parse-github-repo.test.ts"
+    "test": "node --experimental-strip-types --test lib/parse-github-repo.test.ts lib/generators.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",

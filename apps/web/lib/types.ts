@@ -16,11 +16,45 @@ export interface Finding {
   unified_diff: string | null;
 }
 
+export type TileStatus = "PASSING" | "WARNING" | "FAILING" | "RUNTIME_ONLY";
+
+export interface Tile {
+  id: string;
+  name: string;
+  status: TileStatus;
+  findings: number;
+  note: string | null;
+}
+
+export interface Matrix {
+  tiles: Tile[];
+  passing: number;
+  warnings: number;
+  failing: number;
+  runtime_only: number;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  kind: "tool" | "server" | "capability" | "agent";
+  file: string | null;
+  line: number | null;
+}
+
+export interface Graph {
+  trifecta: boolean;
+  nodes: GraphNode[];
+  edges: { from: string; to: string }[];
+}
+
 export interface Report {
   findings: Finding[];
   score: number;
   grade: string;
   warnings: string[];
+  owasp_matrix: Matrix;
+  graph: Graph;
 }
 
 export interface ScanPayload extends Report {
@@ -31,6 +65,11 @@ export interface ScanPayload extends Report {
   total_repo_files: number;
   files_scanned: number;
   partial: boolean;
+  /** `mcp-lock.json` as an object; null without MCP tools or servers. */
+  lock: Record<string, unknown> | null;
+  /** Null until tool definitions are pinned. */
+  lock_hash: string | null;
+  policy_toml: string;
 }
 
 export interface ConfigAudit extends Report {

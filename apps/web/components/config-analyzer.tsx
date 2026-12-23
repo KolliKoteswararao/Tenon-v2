@@ -4,9 +4,10 @@ import { Download } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { analyzeConfig } from "@/lib/api";
+import { download } from "@/lib/download";
 import type { ConfigAudit } from "@/lib/types";
 import { Snippet } from "./code";
-import { FindingRow } from "./finding-row";
+import { findingKey, FindingCard } from "./finding-card";
 
 const EXAMPLE = `{
   "mcpServers": {
@@ -20,16 +21,6 @@ const EXAMPLE = `{
     }
   }
 }`;
-
-function download(name: string, content: string) {
-  const url = URL.createObjectURL(new Blob([content], { type: "text/plain" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  URL.revokeObjectURL(url);
-  toast.success(`Downloaded ${name}`);
-}
 
 export function useConfigAudit() {
   const [text, setText] = useState("");
@@ -58,7 +49,17 @@ export function useConfigAudit() {
 
 type State = ReturnType<typeof useConfigAudit>;
 
+const MAX_CONFIG_BYTES = 256 * 1024;
+
 export function ConfigInput({ state }: { state: State }) {
+  const load = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > MAX_CONFIG_BYTES) {
+      toast.error(`${file.name} is over 256 KB, too large for an MCP configuration.`);
+      return;
+    }
+    state.edit(await file.text());
+  };
   return (
     <form
       onSubmit={(event) => {
@@ -73,13 +74,19 @@ export function ConfigInput({ state }: { state: State }) {
         id="mcp-json"
         value={state.text}
         onChange={(e) => state.edit(e.target.value)}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          void load(e.dataTransfer.files[0]);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && state.text.trim()) void state.run();
         }}
         rows={8}
         spellCheck={false}
         data-lenis-prevent
-        placeholder={'Paste .mcp.json or .cursor/mcp.json\n{ "mcpServers": { … } }'}
+        placeholder={'Paste or drop .mcp.json or .cursor/mcp.json\n{ "mcpServers": { … } }'}
         className="block w-full resize-y rounded border border-line-strong bg-paper p-3 font-mono text-xs leading-relaxed outline-none focus:border-ink"
       />
       <div className="mt-2 flex flex-wrap items-center gap-3">
@@ -93,6 +100,18 @@ export function ConfigInput({ state }: { state: State }) {
         <button type="button" onClick={() => state.edit(EXAMPLE)} className="text-sm underline">
           Use an example
         </button>
+        <label className="cursor-pointer text-sm underline focus-within:outline-2 focus-within:outline-ink">
+          Choose a file
+          <input
+            type="file"
+            accept=".json,application/json"
+            className="sr-only"
+            onChange={(e) => {
+              void load(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
         <span className="text-xs text-muted">Sent to your worker only. Nothing is stored.</span>
       </div>
       {state.error && (
@@ -120,7 +139,7 @@ export function ConfigResults({ audit }: { audit: ConfigAudit }) {
         {audit.wrapped_servers.length === 1 ? "server" : "servers"}
       </p>
       {audit.findings.map((finding) => (
-        <FindingRow key={`${finding.rule_id}:${finding.line}:${finding.column}`} finding={finding} />
+        <FindingCard key={findingKey(finding)} finding={finding} />
       ))}
       {audit.warnings.map((warning) => (
         <p key={warning} className="text-sm text-tainted">

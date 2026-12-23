@@ -13,6 +13,7 @@ import {
   useState,
 } from "react";
 import { Toaster } from "sonner";
+import type { Connection } from "@/lib/github";
 import type { ScenarioId } from "@/lib/types";
 import { CommandPalette } from "./command-palette";
 import { ConnectGitHub } from "./connect-github";
@@ -31,8 +32,10 @@ interface App {
   pasteConfig: () => void;
   openPalette: () => void;
   openConnect: () => void;
-  account: { login: string; avatar_url: string } | null;
-  setAccount: (account: App["account"]) => void;
+  account: Connection["account"] | null;
+  /** The GitHub connection, shared by the dialog and the connectors page. */
+  connection: Connection | null;
+  setConnection: (connection: Connection | null) => void;
 }
 
 const Context = createContext<App | null>(null);
@@ -51,7 +54,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const [request, setRequest] = useState<App["request"]>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [account, setAccount] = useState<App["account"]>(null);
+  const [connection, setConnection] = useState<Connection | null>(null);
   const lenis = useRef<Lenis | null>(null);
 
   useEffect(() => {
@@ -121,10 +124,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
       },
       openPalette: () => setPaletteOpen(true),
       openConnect: () => setConnectOpen(true),
-      account,
-      setAccount,
+      account: connection?.account ?? null,
+      connection,
+      setConnection,
     }),
-    [theme, toggleTheme, heroTab, request, goTo, account],
+    [theme, toggleTheme, heroTab, request, goTo, connection],
   );
 
   return (

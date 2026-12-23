@@ -6,7 +6,7 @@ export default function Page() {
       title="Directory"
       phase={7}
       will="list scanned MCP servers you can search and filter"
-      today={{ href: "/scan/tenon-fixtures/vulnerable-mcp-server", label: "See a sample scan" }}
+      today={{ href: "/scan/tenon-fixtures/poisoned-mcp", label: "See a sample scan" }}
     />
   );
 }

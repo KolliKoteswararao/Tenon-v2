@@ -477,3 +477,30 @@ async fn ingest_checks_the_token_and_stores_sanitized_signed_receipts() {
     assert!(event.detail.contains("[REDACTED]"), "{}", event.detail);
     assert!(!event.detail.contains('\u{202E}'));
 }
+
+#[tokio::test]
+async fn the_short_fixture_names_scan_the_same_samples() {
+    let worker = worker().await;
+    for (short, full) in [
+        ("poisoned-mcp", "vulnerable-mcp-server"),
+        ("hardened-mcp", "hardened-mcp-server"),
+    ] {
+        let (status, aliased) = worker
+            .get(&format!("/v1/scans/tenon-fixtures/{short}"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, original) = worker
+            .get(&format!("/v1/scans/tenon-fixtures/{full}"))
+            .await;
+        assert_eq!(aliased["repo"], short);
+        assert_eq!(aliased["findings"], original["findings"]);
+    }
+}
+
+#[tokio::test]
+async fn an_optional_lookup_answers_null_instead_of_404() {
+    let worker = worker().await;
+    let (status, body) = worker.get("/v1/scans/octo/unseen?optional=true").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, Value::Null);
+}

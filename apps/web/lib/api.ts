@@ -4,10 +4,13 @@ import type { ConfigAudit, Scenario, ScenarioId, ScanPayload } from "./types";
 export class WorkerError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(message: string, code: string, status: number) {
+  /** When a GitHub rate limit lifts, in seconds since the epoch. */
+  readonly resetEpochS: number | null;
+  constructor(message: string, code: string, status: number, resetEpochS: number | null = null) {
     super(message);
     this.code = code;
     this.status = status;
+    this.resetEpochS = resetEpochS;
   }
 }
 
@@ -53,13 +56,18 @@ export async function analyzeConfig(text: string): Promise<ConfigAudit> {
   return (await response.json()) as ConfigAudit;
 }
 
+/** The worker's cached scan, or null when it has none. */
 export async function lookupScan(
   owner: string,
   repo: string,
   signal: AbortSignal,
-): Promise<ScanPayload> {
-  const path = `/v1/scans/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-  return (await (await call(path, { signal })).json()) as ScanPayload;
+): Promise<ScanPayload | null> {
+  const path = `/v1/scans/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?optional=true`;
+  return (await (await call(path, { signal })).json()) as ScanPayload | null;
+}
+
+export async function workerHealth(signal: AbortSignal): Promise<{ github_token: boolean }> {
+  return (await (await call("/health", { signal })).json()) as { github_token: boolean };
 }
 
 export interface ScanProgress {
@@ -101,8 +109,13 @@ export async function streamScan(
       if (name === "progress") onProgress(JSON.parse(data) as ScanProgress);
       if (name === "result") return JSON.parse(data) as ScanPayload;
       if (name === "error") {
-        const error = JSON.parse(data) as { code: string; message: string; status: number };
-        throw new WorkerError(error.message, error.code, error.status);
+        const error = JSON.parse(data) as {
+          code: string;
+          message: string;
+          status: number;
+          reset_epoch_s: number | null;
+        };
+        throw new WorkerError(error.message, error.code, error.status, error.reset_epoch_s);
       }
     }
   }

@@ -2,8 +2,8 @@ export const WORKER_URL = process.env.NEXT_PUBLIC_TENON_WORKER_URL ?? "http://12
 
 export const FIXTURE_OWNER = "tenon-fixtures";
 export const FIXTURES = [
-  "vulnerable-mcp-server",
-  "hardened-mcp-server",
+  "poisoned-mcp",
+  "hardened-mcp",
   "agent-config",
   "python-agent",
 ] as const;

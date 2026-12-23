@@ -1,123 +1,262 @@
 "use client";
 
+import { AnimatePresence, motion } from "motion/react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { lookupScan, streamScan, WorkerError, type ScanProgress } from "@/lib/api";
 import { FIXTURE_OWNER } from "@/lib/config";
 import { parseGitHubRepo } from "@/lib/parse-github-repo";
 import type { ScanPayload } from "@/lib/types";
-import { FindingRow } from "./finding-row";
+import { Findings } from "./dossier/findings";
+import { InstrumentStrip } from "./dossier/instrument-strip";
+import { LockPolicy } from "./dossier/lock-policy";
+import { OwaspMatrix } from "./dossier/owasp-matrix";
+import { Trifecta } from "./dossier/trifecta";
+import { Tabs } from "./tabs";
+
+interface Failure {
+  code: string;
+  message: string;
+  hint: string | null;
+}
+
+/** What to do about each error. The worker's own message is always shown. */
+function hintFor(error: WorkerError): string | null {
+  const local = "or clone the repository and run tenon scan . on your machine";
+  switch (error.code) {
+    case "github_not_found":
+      return `Check the spelling. If the repository is private, set GITHUB_TOKEN where tenon-worker runs and restart it, ${local}.`;
+    case "github_rate_limited": {
+      const when = error.resetEpochS
+        ? `The limit resets at ${new Date(error.resetEpochS * 1000).toLocaleTimeString()}. `
+        : "";
+      return `${when}A GITHUB_TOKEN on the worker raises the limit, ${local}.`;
+    }
+    case "github_forbidden":
+      return `The worker's token is not allowed to read this repository. Private and SSO-protected repositories need a token with access, ${local}.`;
+    case "github_bad_token":
+      return "GitHub rejected the worker's GITHUB_TOKEN. Replace it and restart tenon-worker.";
+    default:
+      return null;
+  }
+}
+
+function failureOf(cause: unknown): Failure {
+  if (cause instanceof WorkerError) {
+    return {
+      code: `${cause.status || ""} ${cause.code}`.trim(),
+      message: cause.message,
+      hint: hintFor(cause),
+    };
+  }
+  return { code: "unexpected", message: String(cause), hint: null };
+}
+
+const STAGES = [
+  ["connect", "Contacting the worker"],
+  ["listing", "Listing files"],
+  ["downloading", "Downloading"],
+  ["scanning", "Running rules"],
+] as const;
+
+function Telemetry({ progress }: { progress: ScanProgress | null }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const started = performance.now();
+    const timer = setInterval(() => setElapsed(performance.now() - started), 100);
+    return () => clearInterval(timer);
+  }, []);
+  const current = Math.max(
+    0,
+    STAGES.findIndex(([id]) => id === progress?.stage),
+  );
+  return (
+    <div role="status" className="rounded-md border border-line bg-surface p-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+        <p className="min-w-0 break-words">{progress?.message ?? STAGES[0][1]}</p>
+        <p className="font-mono text-xs text-muted">
+          {progress?.stage === "downloading" && `${progress.done}/${progress.total} files, `}
+          {(elapsed / 1000).toFixed(1)} s
+        </p>
+      </div>
+      <ol className="mt-3 grid grid-cols-4 gap-1.5">
+        {STAGES.map(([id, label], index) => {
+          const share =
+            index < current
+              ? 1
+              : index > current
+                ? 0
+                : id === "downloading" && progress?.total
+                  ? progress.done / progress.total
+                  : 0.5;
+          return (
+            <li key={id} className="min-w-0">
+              <div className="h-1 overflow-hidden rounded-full bg-sunken">
+                <motion.div
+                  className="h-full origin-left bg-ink"
+                  initial={{ scaleX: 0 }}
+                  animate={{ scaleX: share }}
+                  transition={{ type: "spring", stiffness: 420, damping: 40, mass: 0.8 }}
+                />
+              </div>
+              <p className={`mt-1.5 truncate text-[11px] ${index <= current ? "" : "text-muted"}`}>
+                {label}
+              </p>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+type TabId = "findings" | "graph" | "lock";
+
+function Dossier({ scan }: { scan: ScanPayload }) {
+  const [tab, setTab] = useState<TabId>("findings");
+  const [selected, setSelected] = useState<string | null>(null);
+  const tile = scan.owasp_matrix.tiles.find((t) => t.id === selected) ?? null;
+  return (
+    <div className="space-y-8">
+      <div>
+        <InstrumentStrip scan={scan} origin={location.origin} />
+        {scan.warnings.map((warning) => (
+          <p key={warning} className="mt-2 text-sm break-words text-tainted">
+            {warning}
+          </p>
+        ))}
+      </div>
+      <OwaspMatrix
+        matrix={scan.owasp_matrix}
+        selected={selected}
+        onSelect={(id) => {
+          setSelected(id);
+          setTab("findings");
+        }}
+      />
+      <div>
+        <Tabs<TabId>
+          group="dossier"
+          active={tab}
+          onChange={setTab}
+          tabs={[
+            { id: "findings", label: "Findings", count: scan.findings.length },
+            { id: "graph", label: "Capability Graph" },
+            { id: "lock", label: "Lockfile & Policy" },
+          ]}
+        />
+        <div
+          id="dossier-panel"
+          role="tabpanel"
+          aria-labelledby={`dossier-tab-${tab}`}
+          className="pt-4"
+        >
+          {tab === "findings" && (
+            <Findings
+              key={selected}
+              findings={scan.findings}
+              tile={tile}
+              onClear={() => setSelected(null)}
+            />
+          )}
+          {tab === "graph" && <Trifecta graph={scan.graph} />}
+          {tab === "lock" && <LockPolicy scan={scan} />}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string; gitRef?: string }) {
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [result, setResult] = useState<ScanPayload | null>(null);
-  const [error, setError] = useState<{ message: string; code: string } | null>(null);
+  const [failure, setFailure] = useState<Failure | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const sample = owner === FIXTURE_OWNER;
 
   useEffect(() => {
     const abort = new AbortController();
     setResult(null);
-    setError(null);
+    setFailure(null);
     setProgress(null);
     const address = `${owner}/${repo}${gitRef ? `/tree/${gitRef}` : ""}`;
     const parsed = parseGitHubRepo(address);
     if (!parsed.ok) {
-      setError({ message: parsed.error, code: "invalid_repository" });
+      setFailure({ code: "invalid_repository", message: parsed.error, hint: null });
       return;
     }
-    const scan =
-      owner === FIXTURE_OWNER
-        ? lookupScan(owner, repo, abort.signal)
-        : streamScan(address, setProgress, abort.signal);
-    scan.then(setResult).catch((cause: unknown) => {
-      if (abort.signal.aborted) return;
-      setError(
-        cause instanceof WorkerError
-          ? { message: cause.message, code: `${cause.status || ""} ${cause.code}`.trim() }
-          : { message: String(cause), code: "unexpected" },
-      );
-    });
+    const run = async () => {
+      // The cache holds default branches only; "Scan again" skips it.
+      if (sample || (!gitRef && attempt === 0)) {
+        const cached = await lookupScan(owner, repo, abort.signal);
+        if (cached) return cached;
+        if (sample) {
+          throw new WorkerError(`There is no sample called ${repo}`, "scan_not_found", 404);
+        }
+      }
+      return streamScan(address, setProgress, abort.signal);
+    };
+    run()
+      .then((scan) => !abort.signal.aborted && setResult(scan))
+      .catch((cause: unknown) => !abort.signal.aborted && setFailure(failureOf(cause)));
     return () => abort.abort();
-  }, [owner, repo, gitRef, attempt]);
+  }, [owner, repo, gitRef, attempt, sample]);
+
+  const again = () => setAttempt((n) => n + 1);
+  const state = failure ? "error" : result ? "done" : "scanning";
 
   return (
-    <div className="mx-auto min-h-[60vh] max-w-5xl px-4 py-10 sm:px-6">
+    <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-8 sm:px-6">
       <Link href="/" className="text-sm text-muted underline">
         Scan another
       </Link>
-      <h1 className="mt-3 font-mono text-xl break-all">
-        {owner}/{repo}
-        {gitRef && <span className="text-muted"> at {gitRef}</span>}
-      </h1>
-
-      {!result && !error && (
-        <div aria-live="polite" className="mt-8">
-          <p className="text-sm">
-            {progress?.message ?? "Contacting the worker"}
-            {progress && progress.total > 0 && (
-              <span className="font-mono text-muted">
-                {" "}
-                {progress.done}/{progress.total}
-              </span>
-            )}
-          </p>
-          <div className="mt-2 h-px w-full bg-line">
-            <div
-              className="h-px bg-ink transition-[width]"
-              style={{
-                width: `${progress?.total ? (progress.done / progress.total) * 100 : 4}%`,
-              }}
-            />
-          </div>
+      <div className="mt-3 mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="font-mono text-xl break-all">
+            {owner}/{repo}
+            {gitRef && <span className="text-muted"> at {gitRef}</span>}
+          </h1>
+          {sample && <p className="mt-1 text-sm text-muted">A sample built into the worker.</p>}
         </div>
-      )}
-
-      {error && (
-        <div role="alert" className="mt-8 rounded-md border border-block bg-surface p-4">
-          <p className="font-mono text-xs text-block-text">{error.code}</p>
-          <p className="mt-1 text-sm break-words">{error.message}</p>
+        {result && !sample && (
           <button
             type="button"
-            onClick={() => setAttempt((n) => n + 1)}
-            className="mt-3 rounded bg-ink px-3 py-1.5 text-sm text-paper"
+            onClick={again}
+            className="rounded border border-line-strong bg-surface px-3 py-1.5 text-sm hover:border-ink"
           >
             Scan again
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
-      {result && (
-        <>
-          <p className="mt-6 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
-            <span className="font-serif text-5xl">{result.grade}</span>
-            <span className="font-mono">{result.score}/100</span>
-            <span className="text-muted">
-              {result.files_scanned} of {result.total_repo_files} files in {result.duration_ms} ms
-            </span>
-            {result.partial && (
-              <span className="rounded border border-tainted px-1.5 text-xs text-tainted">
-                Partial scan
-              </span>
-            )}
-          </p>
-          {result.warnings.map((warning) => (
-            <p key={warning} className="mt-2 text-sm break-words text-tainted">
-              {warning}
-            </p>
-          ))}
-          <div className="mt-6 space-y-3">
-            {result.findings.length === 0 && (
-              <p className="text-sm">No findings. The static rules matched nothing here.</p>
-            )}
-            {result.findings.map((finding) => (
-              <FindingRow
-                key={`${finding.rule_id}:${finding.file_path}:${finding.line}:${finding.column}`}
-                finding={finding}
-              />
-            ))}
-          </div>
-        </>
-      )}
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={state}
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -8 }}
+          transition={{ duration: 0.18 }}
+        >
+          {state === "scanning" && <Telemetry progress={progress} />}
+          {failure && (
+            <div role="alert" className="rounded-md border border-block bg-surface p-4">
+              <p className="font-mono text-xs text-block-text">{failure.code}</p>
+              <p className="mt-1 text-sm break-words">{failure.message}</p>
+              {failure.hint && (
+                <p className="mt-2 max-w-prose text-sm break-words text-muted">{failure.hint}</p>
+              )}
+              <button
+                type="button"
+                onClick={again}
+                className="mt-3 rounded bg-ink px-3 py-1.5 text-sm text-paper"
+              >
+                Scan again
+              </button>
+            </div>
+          )}
+          {result && <Dossier scan={result} />}
+        </motion.div>
+      </AnimatePresence>
     </div>
   );
 }

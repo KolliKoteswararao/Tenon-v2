@@ -1,12 +1,8 @@
-import { Upcoming } from "@/components/upcoming";
+import type { Metadata } from "next";
+import { ConnectHub } from "@/components/connect/hub";
 
-export default function Page() {
-  return (
-    <Upcoming
-      title="Connectors"
-      phase={6}
-      will="connect GitHub, Claude Code and a Docker shield from one place"
-      today={{ href: "/#scan", label: "Audit an .mcp.json now" }}
-    />
-  );
+export const metadata: Metadata = { title: "Connectors: Tenon" };
+
+export default function ConnectPage() {
+  return <ConnectHub />;
 }

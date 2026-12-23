@@ -1,8 +1,9 @@
 "use client";
 
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Download } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { download } from "@/lib/download";
 import { highlight, type Lang } from "@/lib/shiki";
 
 export function CopyButton({ text, label }: { text: string; label: string }) {
@@ -50,14 +51,39 @@ export function Code({ code, lang }: { code: string; lang: Lang }) {
   );
 }
 
-export function Snippet({ title, code, lang }: { title: string; code: string; lang: Lang }) {
+export function Snippet({
+  title,
+  code,
+  lang,
+  filename,
+}: {
+  title: string;
+  code: string;
+  lang: Lang;
+  /** Offers the content as a file of this name. */
+  filename?: string;
+}) {
   return (
     <figure className="min-w-0 overflow-hidden rounded-md border border-line bg-surface">
       <figcaption className="flex items-center justify-between gap-3 border-b border-line px-3 py-1.5">
         <span className="min-w-0 truncate font-mono text-xs">{title}</span>
-        <CopyButton text={code} label={title} />
+        <span className="flex shrink-0 gap-1.5">
+          {filename && (
+            <button
+              type="button"
+              onClick={() => download(filename, code)}
+              className="flex items-center gap-1.5 rounded border border-line px-2 py-1 text-xs text-muted hover:border-line-strong hover:text-ink"
+            >
+              <Download size={12} />
+              Download
+            </button>
+          )}
+          <CopyButton text={code} label={title} />
+        </span>
       </figcaption>
-      <Code code={code} lang={lang} />
+      <div className="max-h-112 overflow-y-auto" data-lenis-prevent>
+        <Code code={code} lang={lang} />
+      </div>
     </figure>
   );
 }

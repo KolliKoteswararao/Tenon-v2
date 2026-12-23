@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -253,9 +253,18 @@ async fn fixture(name: &str) -> Result<Option<Payload>, ApiError> {
     }))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Lookup {
+    /// Answer `200 null` when there is no scan yet. A browser logs every 404 as
+    /// an error, and "not scanned yet" is not one.
+    #[serde(default)]
+    optional: bool,
+}
+
 pub(crate) async fn lookup(
     State(state): State<Arc<AppState>>,
     Path((owner, repo)): Path<(String, String)>,
+    Query(lookup): Query<Lookup>,
 ) -> Response {
     if owner == fixtures::OWNER {
         match fixture(&repo).await {
@@ -265,6 +274,9 @@ pub(crate) async fn lookup(
         }
     } else if let Some(payload) = state.cache.get(&owner, &repo) {
         return json_response(StatusCode::OK, &*payload);
+    }
+    if lookup.optional {
+        return json_response(StatusCode::OK, &Value::Null);
     }
     ApiError::new(
         StatusCode::NOT_FOUND,

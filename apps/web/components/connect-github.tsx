@@ -5,7 +5,7 @@ import { FolderGit2, Lock, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { connect, type Connection } from "@/lib/github";
+import { connect } from "@/lib/github";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { supabase } from "@/lib/supabase";
 import { useApp } from "./providers";
@@ -18,10 +18,9 @@ const field =
 const submit = "rounded bg-ink px-3 py-2 text-sm text-paper disabled:opacity-50";
 
 export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { setAccount } = useApp();
+  const { connection, setConnection } = useApp();
   const router = useRouter();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [connection, setConnection] = useState<Connection | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [token, setToken] = useState("");
@@ -41,7 +40,6 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
       try {
         const next = await connect(credential);
         setConnection(next);
-        setAccount(next.account);
         sessionStorage.setItem(STORE, JSON.stringify(credential));
         if (announce) toast.success(`Connected as ${next.account.login}`);
       } catch (cause) {
@@ -50,7 +48,7 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
         setBusy(false);
       }
     },
-    [setAccount],
+    [setConnection],
   );
 
   // Restore this tab's connection, or pick up the token Supabase OAuth returned.
@@ -71,7 +69,6 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
   const disconnect = async () => {
     sessionStorage.removeItem(STORE);
     setConnection(null);
-    setAccount(null);
     setToken("");
     await client?.auth.signOut();
     toast("Disconnected from GitHub");

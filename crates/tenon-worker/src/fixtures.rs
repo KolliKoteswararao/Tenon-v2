@@ -29,7 +29,17 @@ const FIXTURES: &[Fixture] = &[
     fixture!("python-agent", ["agent.py"]),
 ];
 
+/// Short names for the attacked sample and its fixed twin.
+const ALIASES: [(&str, &str); 2] = [
+    ("poisoned-mcp", "vulnerable-mcp-server"),
+    ("hardened-mcp", "hardened-mcp-server"),
+];
+
 pub fn files(name: &str) -> Option<Vec<SourceFile>> {
+    let name = ALIASES
+        .iter()
+        .find(|(short, _)| *short == name)
+        .map_or(name, |(_, full)| full);
     let (_, files) = FIXTURES.iter().find(|(known, _)| *known == name)?;
     Some(
         files

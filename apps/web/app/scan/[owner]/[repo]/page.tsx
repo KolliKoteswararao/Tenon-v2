@@ -14,5 +14,5 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 export default async function ScanPage({ params, searchParams }: Props) {
   const { owner, repo } = await params;
   const { ref } = await searchParams;
-  return <ScanView owner={owner} repo={repo} gitRef={ref} />;
+  return <ScanView key={`${owner}/${repo}/${ref ?? ""}`} owner={owner} repo={repo} gitRef={ref} />;
 }
