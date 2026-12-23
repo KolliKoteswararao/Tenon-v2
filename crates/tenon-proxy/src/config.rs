@@ -11,6 +11,18 @@ use tenon_scanner::tools::Class;
 
 use crate::policy::Mode;
 
+/// Where the local dashboard is served. Not 3000, which any dev server takes.
+pub const DASHBOARD_PORT: u16 = 4311;
+
+/// The web origins the bridge trusts: `TENON_DASHBOARD_ORIGIN` if set, else the
+/// policy's `allowed_origins`.
+pub fn dashboard_origins(environment: Option<&str>, configured: &[String]) -> Vec<String> {
+    match environment.map(|o| o.trim().trim_end_matches('/')) {
+        Some(origin) if !origin.is_empty() => vec![origin.to_string()],
+        _ => configured.to_vec(),
+    }
+}
+
 /// Key holding the real server of a wrapped URL entry.
 pub const UPSTREAM_KEY: &str = "tenonUpstream";
 
@@ -51,8 +63,8 @@ impl Default for ProxySection {
             mode: Mode::Audit,
             bridge: "127.0.0.1:8789".into(),
             allowed_origins: vec![
-                "http://127.0.0.1:3000".into(),
-                "http://localhost:3000".into(),
+                format!("http://127.0.0.1:{DASHBOARD_PORT}"),
+                format!("http://localhost:{DASHBOARD_PORT}"),
             ],
             hold_timeout_secs: 300,
         }
@@ -78,6 +90,8 @@ impl Default for LockSection {
 pub struct SandboxSection {
     pub workspace_root: String,
     pub deny_paths: Vec<String>,
+    /// Folders outside the workspace a tainted session may still read.
+    pub allow_read_roots: Vec<String>,
 }
 
 impl Default for SandboxSection {
@@ -85,6 +99,7 @@ impl Default for SandboxSection {
         Self {
             workspace_root: ".".into(),
             deny_paths: Vec::new(),
+            allow_read_roots: Vec::new(),
         }
     }
 }

@@ -107,6 +107,10 @@ pub struct SqlSection {
     /// Argument names that carry SQL.
     #[serde(default = "sql_arguments")]
     pub arguments: Vec<String>,
+    /// Tools whose job is to run SQL. Only these can be treated as reads, and
+    /// every string argument they take is checked.
+    #[serde(default)]
+    pub tools: BTreeSet<String>,
 }
 
 fn yes() -> bool {

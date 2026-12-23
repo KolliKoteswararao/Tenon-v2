@@ -11,6 +11,12 @@ receipts = "/var/lib/tenon/shield-receipts.db"
 [sql]
 dialect = "postgres"
 read_only = true
+# Name the tools that run SQL. Only these are treated as reads (and draw on the
+# read quota) once their query is proven read-only, and every string argument
+# they take is checked. A tool classified as shell or network is never
+# downgraded; if a name such as `execute_sql` is classified as shell, set its
+# class under [tools.execute_sql] classes = ["READ"].
+tools = ["query"]
 
 [session]
 idle_timeout_secs = 1800

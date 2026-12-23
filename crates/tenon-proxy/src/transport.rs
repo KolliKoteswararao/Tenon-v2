@@ -5,18 +5,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tenon_protocol::crypto::{KeyRing, Keypair, PublicKey};
 use tenon_protocol::handshake::{
-    ClientHandshake, ClientSession, Frame, H_PHASE, HandshakeError, RequestProof, SynAck,
+    ClientHandshake, ClientSession, Frame, H_PHASE, H_TAINT, HandshakeError, RequestProof,
+    RstReason, SynAck, Taint, TaintBody,
 };
 use tenon_protocol::lock::{DriftMode, McpLock};
 use tenon_protocol::now_ms;
 use tenon_protocol::store::Scope;
+use tenon_protocol::taint::{TaintBarrier, TaintState};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -31,6 +33,9 @@ const DEPTH: usize = 256;
 pub struct Link {
     pub to_server: mpsc::Sender<Value>,
     pub from_server: mpsc::Receiver<Value>,
+    /// This connection's taint. A shield session renewed by the transport
+    /// carries it over.
+    pub taint: TaintBarrier,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,14 +140,30 @@ pub fn stdio(spec: &ServerSpec) -> Result<Link, TransportError> {
     Ok(Link {
         to_server,
         from_server,
+        taint: TaintBarrier::new(),
     })
 }
 
-/// An authenticated shield session.
-struct Signer {
-    keypair: Keypair,
-    session_id: String,
+/// One connection's state: replaced as a whole when a shield session is renewed.
+#[derive(Default)]
+struct Session {
+    /// Set for a shield session; every request is then signed.
+    id: Option<String>,
     seq: AtomicU64,
+    /// `Mcp-Session-Id` and `MCP-Protocol-Version`, learnt from `initialize`.
+    mcp: Mutex<(Option<String>, Option<String>)>,
+}
+
+/// What it takes to open a shield session again.
+struct Renewal {
+    identity: ShieldIdentity,
+    pinned: McpLock,
+    drift: DriftMode,
+    mode: Mode,
+    taint: TaintBarrier,
+    /// The client's `initialize` request, replayed into a new session.
+    hello: Mutex<Option<Value>>,
+    one_at_a_time: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -150,10 +171,24 @@ struct Http {
     client: reqwest::Client,
     url: String,
     headers: Arc<BTreeMap<String, String>>,
-    signer: Option<Arc<Signer>>,
-    /// `Mcp-Session-Id` and `MCP-Protocol-Version`, learnt from `initialize`.
-    mcp: Arc<Mutex<(Option<String>, Option<String>)>>,
+    shield: Option<Arc<Renewal>>,
+    session: Arc<RwLock<Arc<Session>>>,
 }
+
+enum Failure {
+    /// The shield says, over its own signature, that the session is gone. It
+    /// refused the request, so sending it again cannot run it twice.
+    Expired,
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+const EXPIRED: &str = "the shield session expired or was reset and could not be renewed";
 
 fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     // A redirect could carry the configured credentials somewhere else.
@@ -164,8 +199,13 @@ fn http_client() -> Result<reqwest::Client, reqwest::Error> {
 }
 
 impl Http {
+    fn current(&self) -> Arc<Session> {
+        Arc::clone(&self.session.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn request(
         &self,
+        session: &Session,
         method: reqwest::Method,
         payload: &[u8],
     ) -> Result<reqwest::RequestBuilder, String> {
@@ -176,22 +216,21 @@ impl Http {
         for (name, value) in self.headers.iter() {
             request = request.header(name, value);
         }
-        let (session, version) = self
+        let (upstream, version) = session
             .mcp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let Some(session) = session {
-            request = request.header("mcp-session-id", session);
+        if let Some(upstream) = upstream {
+            request = request.header("mcp-session-id", upstream);
         }
         if let Some(version) = version {
             request = request.header("mcp-protocol-version", version);
         }
-        if let Some(signer) = &self.signer {
-            let seq = signer.seq.fetch_add(1, Ordering::SeqCst);
-            let proof =
-                RequestProof::for_payload(&signer.session_id, seq, payload, &signer.keypair)
-                    .map_err(|e| e.to_string())?;
+        if let (Some(renewal), Some(id)) = (&self.shield, &session.id) {
+            let seq = session.seq.fetch_add(1, Ordering::SeqCst);
+            let proof = RequestProof::for_payload(id, seq, payload, &renewal.identity.keypair)
+                .map_err(|e| e.to_string())?;
             for (name, value) in proof.to_headers() {
                 request = request.header(name, value);
             }
@@ -199,12 +238,69 @@ impl Http {
         Ok(request)
     }
 
-    async fn deliver(&self, message: &Value, incoming: &mpsc::Sender<Value>) {
+    /// Whether `text` is the shield's signed word that `session` is gone.
+    fn expired(&self, session: &Session, text: &str) -> bool {
+        let (Some(renewal), Ok(Frame::Rst(rst))) = (&self.shield, serde_json::from_str(text))
+        else {
+            return false;
+        };
+        let keys = KeyRing::new(renewal.identity.server_key.clone());
+        rst.verify(&keys, now_ms()).is_ok()
+            && rst.body.reason == RstReason::SessionUnknown
+            && rst.body.session_id == session.id
+    }
+
+    /// Replaces `stale` with a new session, once however many requests noticed.
+    async fn renew(
+        &self,
+        stale: &Arc<Session>,
+        incoming: &mpsc::Sender<Value>,
+    ) -> Result<Arc<Session>, String> {
+        let Some(renewal) = &self.shield else {
+            return Err(EXPIRED.into());
+        };
+        let _one = renewal.one_at_a_time.lock().await;
+        let current = self.current();
+        if !Arc::ptr_eq(&current, stale) {
+            return Ok(current);
+        }
+        let (session, _) = establish(self, renewal)
+            .await
+            .map_err(|e| format!("{EXPIRED}: {e}"))?;
+        let fresh = Arc::new(session);
+        let hello = renewal
+            .hello
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // Greeted before anyone else can use the new session.
+        if let Some(mut hello) = hello {
+            hello["id"] = json!(format!("{}renew", rpc::INTERNAL_ID));
+            let (sink, mut replies) = mpsc::channel(DEPTH);
+            let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            for message in [hello, ready] {
+                if self.post_in(&fresh, &message, &sink).await.is_err() {
+                    return Err(EXPIRED.into());
+                }
+            }
+            while let Ok(reply) = replies.try_recv() {
+                if reply.get("error").is_some() {
+                    return Err(format!("{EXPIRED}: initialize failed"));
+                }
+            }
+        }
+        *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
+        eprintln!("tenon: the shield session expired; a new one is open");
+        tokio::spawn(self.clone().listen(incoming.clone()));
+        Ok(fresh)
+    }
+
+    async fn deliver(&self, session: &Session, message: &Value, incoming: &mpsc::Sender<Value>) {
         if let Value::Object(object) = message {
             if object.get("id").is_some()
                 && let Some(version) = message["result"]["protocolVersion"].as_str()
             {
-                self.mcp.lock().unwrap_or_else(PoisonError::into_inner).1 =
+                session.mcp.lock().unwrap_or_else(PoisonError::into_inner).1 =
                     Some(version.to_string());
             }
             let _ = incoming.send(message.clone()).await;
@@ -213,6 +309,7 @@ impl Http {
 
     async fn read_stream(
         &self,
+        session: &Session,
         response: reqwest::Response,
         incoming: &mpsc::Sender<Value>,
     ) -> Result<(), String> {
@@ -222,7 +319,7 @@ impl Http {
             let chunk = chunk.map_err(|e| e.to_string())?;
             for data in parser.push(&chunk).map_err(str::to_string)? {
                 if let Ok(message) = serde_json::from_str::<Value>(&data) {
-                    self.deliver(&message, incoming).await;
+                    self.deliver(session, &message, incoming).await;
                 }
             }
         }
@@ -230,20 +327,47 @@ impl Http {
     }
 
     async fn post(&self, message: Value, incoming: &mpsc::Sender<Value>) -> Result<(), String> {
+        if let Some(renewal) = &self.shield
+            && rpc::method(&message) == Some("initialize")
+        {
+            *renewal.hello.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
+        }
+        let session = self.current();
+        match self.post_in(&session, &message, incoming).await {
+            Ok(()) => Ok(()),
+            Err(Failure::Other(error)) => Err(error),
+            Err(Failure::Expired) => {
+                let fresh = self.renew(&session, incoming).await?;
+                match self.post_in(&fresh, &message, incoming).await {
+                    Ok(()) => Ok(()),
+                    Err(Failure::Other(error)) => Err(error),
+                    Err(Failure::Expired) => Err(EXPIRED.into()),
+                }
+            }
+        }
+    }
+
+    async fn post_in(
+        &self,
+        session: &Session,
+        message: &Value,
+        incoming: &mpsc::Sender<Value>,
+    ) -> Result<(), Failure> {
         let payload = message.to_string().into_bytes();
         let response = self
-            .request(reqwest::Method::POST, &payload)?
+            .request(session, reqwest::Method::POST, &payload)?
             .header("content-type", "application/json")
             .body(payload)
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(session) = response
+        if let Some(upstream) = response
             .headers()
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
         {
-            self.mcp.lock().unwrap_or_else(PoisonError::into_inner).0 = Some(session.to_string());
+            session.mcp.lock().unwrap_or_else(PoisonError::into_inner).0 =
+                Some(upstream.to_string());
         }
         let status = response.status();
         let streamed = response
@@ -252,37 +376,35 @@ impl Http {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         if status.is_success() && streamed {
-            return self.read_stream(response, incoming).await;
+            return Ok(self.read_stream(session, response, incoming).await?);
         }
         let text = response.text().await.map_err(|e| e.to_string())?;
         match serde_json::from_str::<Value>(&text) {
             Ok(reply) if reply.get("jsonrpc").is_some() => {
-                self.deliver(&reply, incoming).await;
+                self.deliver(session, &reply, incoming).await;
                 Ok(())
             }
             _ if status.is_success() => Ok(()),
-            _ if self.signer.is_some() && text.contains("SESSION_UNKNOWN") => Err(
-                "the shield session expired or was reset; restart this MCP server to reconnect"
-                    .into(),
-            ),
-            _ => Err(format!("server answered {status}: {text}")),
+            _ if self.expired(session, &text) => Err(Failure::Expired),
+            _ => Err(format!("server answered {status}: {text}").into()),
         }
     }
 
     /// The optional server-to-client stream.
     async fn listen(self, incoming: mpsc::Sender<Value>) {
-        let Ok(request) = self.request(reqwest::Method::GET, b"") else {
+        let session = self.current();
+        let Ok(request) = self.request(&session, reqwest::Method::GET, b"") else {
             return;
         };
         if let Ok(response) = request.send().await
             && response.status().is_success()
         {
-            let _ = self.read_stream(response, &incoming).await;
+            let _ = self.read_stream(&session, response, &incoming).await;
         }
     }
 }
 
-fn run_http(http: Http) -> Link {
+fn run_http(http: Http, taint: TaintBarrier) -> Link {
     let (to_server, mut outgoing) = mpsc::channel::<Value>(DEPTH);
     let (incoming, from_server) = mpsc::channel(DEPTH);
     tokio::spawn(async move {
@@ -315,6 +437,7 @@ fn run_http(http: Http) -> Link {
     Link {
         to_server,
         from_server,
+        taint,
     }
 }
 
@@ -328,14 +451,14 @@ fn base(spec: &ServerSpec) -> Result<Http, TransportError> {
                 .map(|(k, v)| (k.clone(), expand(v)))
                 .collect(),
         ),
-        signer: None,
-        mcp: Arc::default(),
+        shield: None,
+        session: Arc::default(),
     })
 }
 
 /// Streamable HTTP to a server without a shield.
 pub fn http(spec: &ServerSpec) -> Result<Link, TransportError> {
-    Ok(run_http(base(spec)?))
+    Ok(run_http(base(spec)?, TaintBarrier::new()))
 }
 
 pub struct ShieldIdentity {
@@ -402,18 +525,15 @@ pub struct Shielded {
     pub session: ClientSession,
 }
 
-/// Completes the 3-way handshake, then signs every request.
-pub async fn shielded(
-    spec: &ServerSpec,
-    identity: ShieldIdentity,
-    pinned: McpLock,
-    drift: DriftMode,
-    mode: Mode,
-) -> Result<Shielded, TransportError> {
-    let mut http = base(spec)?;
-    let (handshake, syn_ack) = syn(&http, &identity, pinned, drift).await?;
+/// The 3-way handshake, declaring any taint already held.
+async fn establish(
+    http: &Http,
+    renewal: &Renewal,
+) -> Result<(Session, ClientSession), TransportError> {
+    let identity = &renewal.identity;
+    let (handshake, syn_ack) = syn(http, identity, renewal.pinned.clone(), renewal.drift).await?;
     let keys = KeyRing::new(identity.server_key.clone());
-    let answer = match mode {
+    let answer = match renewal.mode {
         Mode::Enforce => handshake.on_syn_ack(&syn_ack, &keys, &identity.keypair, now_ms()),
         Mode::Audit => handshake.on_syn_ack_observing(&syn_ack, &keys, &identity.keypair, now_ms()),
     };
@@ -440,25 +560,59 @@ pub async fn shielded(
             return Err(error.into());
         }
     };
-    let body = serde_json::to_string(&Frame::Ack(ack))
-        .map_err(|e| TransportError::Refused(e.to_string()))?;
-    let response = http
-        .client
-        .post(&http.url)
-        .header(H_PHASE, "ACK")
-        .body(body)
-        .send()
-        .await?;
+    let refused = |e: &dyn std::fmt::Display| TransportError::Refused(e.to_string());
+    let body = serde_json::to_string(&Frame::Ack(ack)).map_err(|e| refused(&e))?;
+    let mut request = http.client.post(&http.url).header(H_PHASE, "ACK");
+    if renewal.taint.state() == TaintState::Tainted {
+        let carried = Taint::sign(
+            TaintBody {
+                session_id: session.session_id.clone(),
+                client_id: identity.client_id.clone(),
+                taint: TaintState::Tainted,
+                timestamp_ms: now_ms(),
+            },
+            &identity.keypair,
+        )
+        .map_err(|e| refused(&e))?;
+        let value = serde_json::to_string(&carried).map_err(|e| refused(&e))?;
+        request = request.header(H_TAINT, value);
+    }
+    let response = request.body(body).send().await?;
     if !response.status().is_success() {
         return Err(TransportError::Refused(response.text().await?));
     }
-    http.signer = Some(Arc::new(Signer {
-        keypair: identity.keypair,
-        session_id: session.session_id.clone(),
+    let state = Session {
+        id: Some(session.session_id.clone()),
         seq: AtomicU64::new(1),
-    }));
+        mcp: Mutex::default(),
+    };
+    Ok((state, session))
+}
+
+/// Completes the 3-way handshake, then signs every request.
+pub async fn shielded(
+    spec: &ServerSpec,
+    identity: ShieldIdentity,
+    pinned: McpLock,
+    drift: DriftMode,
+    mode: Mode,
+) -> Result<Shielded, TransportError> {
+    let taint = TaintBarrier::new();
+    let renewal = Arc::new(Renewal {
+        identity,
+        pinned,
+        drift,
+        mode,
+        taint: taint.clone(),
+        hello: Mutex::default(),
+        one_at_a_time: tokio::sync::Mutex::default(),
+    });
+    let mut http = base(spec)?;
+    let (state, session) = establish(&http, &renewal).await?;
+    http.session = Arc::new(RwLock::new(Arc::new(state)));
+    http.shield = Some(renewal);
     Ok(Shielded {
-        link: run_http(http),
+        link: run_http(http, taint),
         session,
     })
 }

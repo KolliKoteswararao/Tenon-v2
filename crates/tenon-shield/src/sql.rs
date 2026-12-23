@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use serde::Deserialize;
 use sqlparser::ast::{Expr, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,45 +20,181 @@ pub enum Dialect {
 #[error("not a read-only query: {0}")]
 pub struct SqlViolation(pub String);
 
-/// Functions a `SELECT` can use to change state or reach files and networks.
-const FORBIDDEN_FUNCTIONS: &[&str] = &[
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_stat_file",
-    "lo_import",
-    "lo_export",
-    "lo_unlink",
-    "lo_create",
-    "lo_put",
-    "pg_terminate_backend",
-    "pg_cancel_backend",
-    "pg_reload_conf",
-    "pg_rotate_logfile",
-    "set_config",
-    "setval",
-    "nextval",
-    "dblink",
-    "dblink_exec",
-    "dblink_send_query",
-    "pg_sleep",
-    "pg_advisory_lock",
-    "pg_notify",
-    "pg_switch_wal",
-    "pg_create_restore_point",
-    "pg_drop_replication_slot",
-    "query_to_xml",
-    "load_file",
-    "sleep",
-    "benchmark",
-    "get_lock",
-    "sys_exec",
-    "sys_eval",
-    "load_extension",
-    "writefile",
-    "readfile",
-    "edit",
-    "fts3_tokenizer",
+/// The only functions a read may call: pure scalar, aggregate, window and
+/// set-returning built-ins. Anything else, including every user-defined
+/// function, is refused, so a new way to change state or reach a file or the
+/// network does not have to be known about to be blocked.
+const SAFE_FUNCTIONS: &[&str] = &[
+    // aggregates and windows
+    "array_agg",
+    "avg",
+    "bool_and",
+    "bool_or",
+    "corr",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "cume_dist",
+    "dense_rank",
+    "every",
+    "first_value",
+    "group_concat",
+    "json_agg",
+    "jsonb_agg",
+    "lag",
+    "last_value",
+    "lead",
+    "max",
+    "min",
+    "mode",
+    "nth_value",
+    "ntile",
+    "percent_rank",
+    "percentile_cont",
+    "percentile_disc",
+    "rank",
+    "row_number",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "string_agg",
+    "sum",
+    "total",
+    "var_pop",
+    "var_samp",
+    "variance",
+    // conditionals
+    "coalesce",
+    "greatest",
+    "if",
+    "ifnull",
+    "iif",
+    "isnull",
+    "least",
+    "nullif",
+    // text
+    "btrim",
+    "char",
+    "char_length",
+    "character_length",
+    "concat",
+    "concat_ws",
+    "format",
+    "hex",
+    "initcap",
+    "instr",
+    "left",
+    "length",
+    "lower",
+    "lpad",
+    "ltrim",
+    "md5",
+    "octet_length",
+    "position",
+    "printf",
+    "quote",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "rpad",
+    "rtrim",
+    "split_part",
+    "starts_with",
+    "strpos",
+    "substr",
+    "substring",
+    "trim",
+    "unicode",
+    "upper",
+    // numbers
+    "abs",
+    "ceil",
+    "ceiling",
+    "exp",
+    "floor",
+    "ln",
+    "log",
+    "mod",
+    "power",
+    "rand",
+    "random",
+    "round",
+    "sign",
+    "sqrt",
+    "trunc",
+    // dates and times
+    "age",
+    "curdate",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "curtime",
+    "date",
+    "date_add",
+    "date_format",
+    "date_part",
+    "date_sub",
+    "date_trunc",
+    "datediff",
+    "datetime",
+    "day",
+    "extract",
+    "from_unixtime",
+    "hour",
+    "julianday",
+    "localtime",
+    "localtimestamp",
+    "make_date",
+    "minute",
+    "month",
+    "now",
+    "second",
+    "str_to_date",
+    "strftime",
+    "time",
+    "timestampdiff",
+    "to_char",
+    "to_date",
+    "to_number",
+    "to_timestamp",
+    "unix_timestamp",
+    "unixepoch",
+    "year",
+    // types, JSON and arrays
+    "array_length",
+    "cardinality",
+    "cast",
+    "convert",
+    "generate_series",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_array_length",
+    "json_build_object",
+    "json_each",
+    "json_extract",
+    "json_extract_path",
+    "json_extract_path_text",
+    "json_typeof",
+    "json_unquote",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_array_length",
+    "jsonb_build_object",
+    "jsonb_each",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "jsonb_object_keys",
+    "jsonb_typeof",
+    "row",
+    "row_to_json",
+    "to_json",
+    "to_jsonb",
+    "typeof",
+    "unnest",
 ];
 
 struct ReadOnly;
@@ -75,13 +211,28 @@ fn keyword(statement: &Statement) -> String {
         .to_ascii_uppercase()
 }
 
+/// Unqualified, or in Postgres's own catalog: `evil.count()` is not `count()`.
+/// A quoted name is matched exactly, as the database would.
 fn check_name(name: &ObjectName) -> ControlFlow<SqlViolation> {
-    let last = name.0.last().map(ToString::to_string).unwrap_or_default();
-    let last = last.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase();
-    if FORBIDDEN_FUNCTIONS.contains(&last.as_str()) {
-        return refuse(format!("function `{last}` is not allowed"));
+    let parts: Option<Vec<String>> = name
+        .0
+        .iter()
+        .map(|part| {
+            let ident = part.as_ident()?;
+            Some(match ident.quote_style {
+                Some(_) => ident.value.clone(),
+                None => ident.value.to_ascii_lowercase(),
+            })
+        })
+        .collect();
+    let safe = |f: &str| SAFE_FUNCTIONS.contains(&f);
+    match parts.as_deref() {
+        Some([function]) if safe(function) => ControlFlow::Continue(()),
+        Some([schema, function]) if schema == "pg_catalog" && safe(function) => {
+            ControlFlow::Continue(())
+        }
+        _ => refuse(format!("function `{name}` is not on the safe list")),
     }
-    ControlFlow::Continue(())
 }
 
 fn check_body(body: &SetExpr) -> ControlFlow<SqlViolation> {
@@ -163,17 +314,48 @@ fn mysql_comment_trick(sql: &str) -> bool {
             .any(|(at, _)| !sql[at + 2..].starts_with([' ', '\t', '\n', '\r', '-']))
 }
 
+/// `U&"..."` and `U&'...'` spell a name or string as escape codes, hiding it
+/// from every check that reads the text.
+fn unicode_escape(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    lower.match_indices("u&").any(|(at, _)| {
+        let prefixed = lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !prefixed && lower[at + 2..].starts_with(['"', '\''])
+    })
+}
+
+fn parse(sql: &str, dialect: Dialect) -> Result<Vec<Statement>, ParserError> {
+    match dialect {
+        Dialect::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        Dialect::Mysql => Parser::parse_sql(&MySqlDialect {}, sql),
+        Dialect::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+    }
+}
+
+/// Whether a string in an argument not declared as SQL has to be checked
+/// anyway. A bare word such as `analytics` or `json` is data, unless it parses
+/// as a statement on its own (`VACUUM`).
+pub fn may_be_sql(text: &str, dialect: Dialect) -> bool {
+    let word = text
+        .chars()
+        .all(|c| c.is_alphanumeric() || "_-.:".contains(c))
+        && !text.contains("--");
+    !word || parse(text, dialect).is_ok_and(|statements| !statements.is_empty())
+}
+
 /// Accepts exactly one statement that cannot change anything.
 pub fn check_read_only(sql: &str, dialect: Dialect) -> Result<(), SqlViolation> {
     let violation = |reason: &str| SqlViolation(reason.to_string());
     if dialect == Dialect::Mysql && mysql_comment_trick(sql) {
         return Err(violation("executable or ambiguous comment"));
     }
-    let parsed = match dialect {
-        Dialect::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
-        Dialect::Mysql => Parser::parse_sql(&MySqlDialect {}, sql),
-        Dialect::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
-    };
+    if unicode_escape(sql) {
+        return Err(violation("Unicode escape syntax (U&)"));
+    }
+    let parsed = parse(sql, dialect);
     let statements = parsed.map_err(|e| {
         let upper = sql.to_ascii_uppercase();
         if upper.contains("OUTFILE") || upper.contains("DUMPFILE") {

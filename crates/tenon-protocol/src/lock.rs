@@ -17,6 +17,8 @@ pub enum LockError {
     InvalidTool(usize),
     #[error("tool `{0}` is declared more than once (shadowing)")]
     DuplicateTool(String),
+    #[error("prompt entry {0} has no unique string `name`")]
+    InvalidPrompt(usize),
     #[error("unsupported lockfile version {0}")]
     UnsupportedVersion(u32),
     #[error("lockfile I/O failed: {0}")]
@@ -45,6 +47,70 @@ pub struct McpLock {
     /// How each configured server is launched or reached.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub servers: BTreeMap<String, ServerPin>,
+    /// Per server, the other text it puts in front of the model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surfaces: BTreeMap<String, Surface>,
+}
+
+/// Approved `instructions` and prompt definitions, as hashes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Surface {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompts: BTreeMap<String, String>,
+}
+
+impl Surface {
+    pub fn new(instructions: Option<&str>, prompts: &[Value]) -> Result<Self, LockError> {
+        let mut pinned = BTreeMap::new();
+        for (index, prompt) in prompts.iter().enumerate() {
+            let name = prompt["name"]
+                .as_str()
+                .ok_or(LockError::InvalidPrompt(index))?;
+            let hash = sha256_hex(to_canonical_string(prompt)?.as_bytes());
+            if pinned.insert(name.to_string(), hash).is_some() {
+                return Err(LockError::InvalidPrompt(index));
+            }
+        }
+        Ok(Self {
+            instructions: instructions.map(|text| sha256_hex(text.as_bytes())),
+            prompts: pinned,
+        })
+    }
+
+    pub fn allows_instructions(&self, text: &str) -> bool {
+        self.instructions.as_deref() == Some(sha256_hex(text.as_bytes()).as_str())
+    }
+
+    pub fn allows_prompt(&self, prompt: &Value) -> bool {
+        let (Some(name), Ok(canonical)) = (prompt["name"].as_str(), to_canonical_string(prompt))
+        else {
+            return false;
+        };
+        self.prompts.get(name) == Some(&sha256_hex(canonical.as_bytes()))
+    }
+
+    /// What changed going from this (pinned) surface to `live`, in words.
+    pub fn diff(&self, live: &Self) -> Vec<String> {
+        let mut found = Vec::new();
+        if self.instructions != live.instructions {
+            found.push("instructions changed".to_string());
+        }
+        for (name, hash) in &self.prompts {
+            match live.prompts.get(name) {
+                None => found.push(format!("prompt `{name}` removed")),
+                Some(now) if now != hash => found.push(format!("prompt `{name}` changed")),
+                Some(_) => {}
+            }
+        }
+        let added = live
+            .prompts
+            .keys()
+            .filter(|n| !self.prompts.contains_key(*n));
+        found.extend(added.map(|name| format!("prompt `{name}` added")));
+        found
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +159,9 @@ const EXECUTION_VARIABLES: &[&str] = &[
     "ALL_PROXY",
     "BASH_ENV",
     "PATH",
+    "GIT_SSH_COMMAND",
+    "NODE_PATH",
+    "RUBYOPT",
 ];
 
 /// Case-insensitive: Windows ignores the case of variable names, and many
@@ -162,6 +231,7 @@ impl McpLock {
             tools: locked,
             tools_status: None,
             servers: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         })
     }
 

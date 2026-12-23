@@ -1,6 +1,7 @@
 #![allow(dead_code, reason = "each test file uses a different part")]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,6 +60,23 @@ pub async fn silent<T: std::fmt::Debug>(receiver: &mut mpsc::Receiver<T>) {
     }
 }
 
+pub type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connects to `/ws` the way a browser can: the token goes as a subprotocol.
+pub async fn watch(
+    address: std::net::SocketAddr,
+    token: &str,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{address}/ws").into_client_request()?;
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("tenon, tenon-token.{token}").parse().unwrap(),
+    );
+    Ok(tokio_tungstenite::connect_async(request).await?.0)
+}
+
 /// An engine wired to an in-memory server the test plays itself.
 pub struct Harness {
     pub engine: Engine,
@@ -66,16 +84,54 @@ pub struct Harness {
     pub server_tx: mpsc::Sender<Value>,
     pub bridge: Arc<Bridge>,
     pub workspace: tempfile::TempDir,
+    pub token_file: PathBuf,
+    _state: tempfile::TempDir,
+}
+
+pub const DASHBOARD: &str = "http://127.0.0.1:4311";
+
+pub async fn bridge_at(address: &str, token_file: &Path) -> std::io::Result<Arc<Bridge>> {
+    Bridge::start(address.parse().unwrap(), vec![DASHBOARD.into()], token_file).await
+}
+
+/// The bearer token a local dashboard or script would read.
+pub fn token(token_file: &Path) -> String {
+    std::fs::read_to_string(token_file)
+        .unwrap()
+        .trim()
+        .to_string()
 }
 
 pub async fn harness(drift: DriftMode, pinned: Option<Vec<Value>>) -> Harness {
-    let workspace = tempfile::tempdir().unwrap();
-    let bridge = Bridge::start(
-        "127.0.0.1:0".parse().unwrap(),
-        vec!["http://127.0.0.1:3000".into()],
+    let state = tempfile::tempdir().unwrap();
+    let token_file = state.path().join("bridge.token");
+    let lock = pinned.map(|tools| McpLock::from_tools(&tools).unwrap());
+    harness_with("127.0.0.1:0", state, token_file, drift, lock).await
+}
+
+/// A second server of the same workspace: same hub address and token file.
+pub async fn sibling(hub: &Harness) -> Harness {
+    let address = hub.bridge.address().unwrap().to_string();
+    let state = tempfile::tempdir().unwrap();
+    harness_with(
+        &address,
+        state,
+        hub.token_file.clone(),
+        DriftMode::Quarantine,
+        None,
     )
     .await
-    .unwrap();
+}
+
+pub async fn harness_with(
+    address: &str,
+    state: tempfile::TempDir,
+    token_file: PathBuf,
+    drift: DriftMode,
+    pinned: Option<McpLock>,
+) -> Harness {
+    let workspace = tempfile::tempdir().unwrap();
+    let bridge = bridge_at(address, &token_file).await.unwrap();
     let (to_server, server_rx) = mpsc::channel(64);
     let (server_tx, from_server) = mpsc::channel(64);
     let engine = Engine::start(
@@ -87,7 +143,7 @@ pub async fn harness(drift: DriftMode, pinned: Option<Vec<Value>>) -> Harness {
             sandbox: Sandbox::new(workspace.path(), &[]).unwrap(),
             egress: BTreeSet::new(),
             overrides: BTreeMap::new(),
-            pinned: pinned.map(|tools| McpLock::from_tools(&tools).unwrap()),
+            pinned,
             quarantined: BTreeSet::new(),
             bridge: Arc::clone(&bridge),
             receipts: None,
@@ -96,6 +152,7 @@ pub async fn harness(drift: DriftMode, pinned: Option<Vec<Value>>) -> Harness {
         Link {
             to_server,
             from_server,
+            taint: Default::default(),
         },
     );
     Harness {
@@ -104,6 +161,8 @@ pub async fn harness(drift: DriftMode, pinned: Option<Vec<Value>>) -> Harness {
         server_tx,
         bridge,
         workspace,
+        token_file,
+        _state: state,
     }
 }
 
@@ -133,6 +192,10 @@ impl Harness {
 pub struct Upstream {
     pub tools: Mutex<Vec<Value>>,
     pub received: Mutex<Vec<Value>>,
+    /// Replaces the answer to anything but `initialize` and `tools/list`.
+    pub result: Mutex<Option<Value>>,
+    /// Server instructions and prompts, if it offers any.
+    pub surface: Mutex<Option<(String, Vec<Value>)>>,
 }
 
 impl Upstream {
@@ -157,10 +220,26 @@ async fn mock(State(state): State<Arc<Upstream>>, body: String) -> Response {
         return StatusCode::ACCEPTED.into_response();
     }
     let result = match message["method"].as_str() {
-        Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "serverInfo": {"name": "mock", "version": "1"}}),
+        Some("initialize") => {
+            let mut hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                "serverInfo": {"name": "mock", "version": "1"}});
+            if let Some((instructions, _)) = state.surface.lock().unwrap().as_ref() {
+                hello["instructions"] = json!(instructions);
+                hello["capabilities"] = json!({"prompts": {}});
+            }
+            hello
+        }
+        Some("prompts/list") => {
+            let surface = state.surface.lock().unwrap();
+            json!({"prompts": surface.as_ref().map(|s| s.1.clone()).unwrap_or_default()})
+        }
         Some("tools/list") => json!({"tools": *state.tools.lock().unwrap()}),
-        _ => json!({"content": [{"type": "text", "text": "ok"}]}),
+        _ => state
+            .result
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| json!({"content": [{"type": "text", "text": "ok"}]})),
     };
     (
         [("content-type", "application/json")],
@@ -173,6 +252,8 @@ pub async fn upstream() -> (Arc<Upstream>, String) {
     let state = Arc::new(Upstream {
         tools: Mutex::new(standard_tools()),
         received: Mutex::default(),
+        result: Mutex::default(),
+        surface: Mutex::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -198,13 +279,18 @@ pub async fn deploy() -> Deployed {
 
 /// `settings` is extra top-level `shield.toml` text.
 pub async fn deploy_with(settings: &str) -> Deployed {
+    deploy_full(settings, "").await
+}
+
+/// `sql` is extra text for the `[sql]` table.
+pub async fn deploy_full(settings: &str, sql: &str) -> Deployed {
     let (upstream, upstream_url) = upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let client = Keypair::generate().unwrap();
     let server = Keypair::generate().unwrap();
     let server_hex = server.public_key().to_hex();
     let config: ShieldConfig = toml::from_str(&format!(
-        "{settings}\nupstream = \"{upstream_url}\"\nreceipts = {:?}\n[sql]\ndialect = \"postgres\"\n[clients.laptop]\npublic_key = \"{}\"\n",
+        "{settings}\nupstream = \"{upstream_url}\"\nreceipts = {:?}\n[sql]\ndialect = \"postgres\"\n{sql}\n[clients.laptop]\npublic_key = \"{}\"\n",
         dir.path().join("receipts.db"),
         client.public_key().to_hex()
     ))
@@ -225,12 +311,21 @@ pub async fn deploy_with(settings: &str) -> Deployed {
 
 impl Deployed {
     pub async fn handshake(&self) -> String {
+        self.handshake_with(&standard_tools()).await
+    }
+
+    /// An empty `pinned` list accepts whatever the server lists now.
+    pub async fn handshake_with(&self, pinned: &[Value]) -> String {
         let http = reqwest::Client::new();
         let handshake = ClientHandshake::start(
             "laptop",
             &self.client,
-            McpLock::from_tools(&standard_tools()).unwrap(),
-            DriftMode::Strict,
+            McpLock::from_tools(pinned).unwrap(),
+            if pinned.is_empty() {
+                DriftMode::Quarantine
+            } else {
+                DriftMode::Strict
+            },
             [Scope::Read, Scope::Write].into(),
             now_ms(),
         )
@@ -245,7 +340,7 @@ impl Deployed {
         };
         let server = tenon_protocol::crypto::PublicKey::from_hex(&self.server_hex).unwrap();
         let (ack, session) = handshake
-            .on_syn_ack(&syn_ack, &KeyRing::new(server), &self.client, now_ms())
+            .on_syn_ack_observing(&syn_ack, &KeyRing::new(server), &self.client, now_ms())
             .unwrap();
         let response = http
             .post(&self.url)

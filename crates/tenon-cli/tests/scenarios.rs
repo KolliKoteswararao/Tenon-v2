@@ -72,13 +72,14 @@ async fn a_write_cannot_race_past_an_untrusted_read() {
             .post(url)
             .header("content-type", "application/json")
             .header("origin", origin)
+            .bearer_auth(token(&h.token_file))
             .body(r#"{"action":"approve_once"}"#)
             .send()
     };
     let hostile = post(url.clone(), "https://evil.example").await.unwrap();
     assert_eq!(hostile.status(), 403);
     silent(&mut h.server_rx).await;
-    let approved = post(url.clone(), "http://127.0.0.1:3000").await.unwrap();
+    let approved = post(url.clone(), DASHBOARD).await.unwrap();
     assert_eq!(approved.status(), 204);
     assert_eq!(next(&mut h.server_rx).await["params"]["name"], "write_file");
     // Every watcher is told the question is closed.
@@ -92,10 +93,7 @@ async fn a_write_cannot_race_past_an_untrusted_read() {
     assert_eq!(resolved["request_id"], hold["request_id"]);
     assert_eq!(resolved["outcome"], "approved");
     // Once means once.
-    assert_eq!(
-        post(url, "http://127.0.0.1:3000").await.unwrap().status(),
-        404
-    );
+    assert_eq!(post(url, DASHBOARD).await.unwrap().status(), 404);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -103,9 +101,7 @@ async fn kill_session_resets_and_nothing_else_gets_through() {
     let mut h = harness(DriftMode::Quarantine, None).await;
     h.list(1, &standard_tools()).await;
     let address = h.bridge.address().unwrap();
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
-        .await
-        .unwrap();
+    let mut socket = watch(address, &token(&h.token_file)).await.unwrap();
 
     h.send(call(2, "get_issue", json!({}))).await;
     let read = next(&mut h.server_rx).await;

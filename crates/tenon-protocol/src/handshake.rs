@@ -10,6 +10,7 @@ use crate::canonical::sha256_hex;
 use crate::crypto::{CryptoError, KeyRing, Keypair, PublicKey, Signable, Signed, random_hex};
 use crate::lock::{DriftMode, DriftVerdict, LockError, McpLock};
 use crate::store::{PendingHandshake, Scope, Session, SessionStore, StoreError};
+use crate::taint::TaintState;
 use crate::{MAX_SKEW_MS, within_skew};
 
 // HTTP header names are case-insensitive; these are lowercase for HTTP/2.
@@ -23,6 +24,8 @@ pub const H_NONCE: &str = "x-tenon-nonce";
 pub const H_SIG: &str = "x-tenon-sig";
 pub const H_SESSION_ID: &str = "x-tenon-session-id";
 pub const H_SEQ: &str = "x-tenon-seq";
+/// Sent with an `ACK` by a client that is already tainted.
+pub const H_TAINT: &str = "x-tenon-taint";
 
 /// Key under JSON-RPC `_meta` that carries a [`Frame`] on transports without headers.
 pub const META_KEY: &str = "dev.tenon/frame";
@@ -100,6 +103,17 @@ pub struct RstBody {
     pub timestamp_ms: u64,
 }
 
+/// The client's taint, carried into a new session. Taint only ever adds, so a
+/// session that has been reset cannot be used to wash it off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaintBody {
+    pub session_id: String,
+    pub client_id: String,
+    pub taint: TaintState,
+    pub timestamp_ms: u64,
+}
+
 /// Covers the exact request bytes and their position in the session. Tool name
 /// and scope are deliberately absent: the shield derives them from the payload
 /// and never trusts a client's description of it.
@@ -126,6 +140,9 @@ impl Signable for HoldBody {
 impl Signable for RstBody {
     const DOMAIN: &'static str = "tenon/v1/rst";
 }
+impl Signable for TaintBody {
+    const DOMAIN: &'static str = "tenon/v1/taint";
+}
 impl Signable for RequestBody {
     const DOMAIN: &'static str = "tenon/v1/request";
 }
@@ -134,6 +151,7 @@ pub type Syn = Signed<SynBody>;
 pub type SynAck = Signed<SynAckBody>;
 pub type Ack = Signed<AckBody>;
 pub type Hold = Signed<HoldBody>;
+pub type Taint = Signed<TaintBody>;
 pub type Rst = Signed<RstBody>;
 pub type RequestProof = Signed<RequestBody>;
 
@@ -510,6 +528,24 @@ impl ServerGate {
             .store
             .establish(&body.session_id, body.quarantined.clone(), now_ms)
             .await?)
+    }
+
+    /// Whether an established session's client declared itself tainted.
+    pub fn carried_taint(
+        &self,
+        frame: &Taint,
+        session: &Session,
+        now_ms: u64,
+    ) -> Result<bool, HandshakeError> {
+        self.clients.verify(&session.client_id, frame, now_ms)?;
+        let body = &frame.body;
+        if body.session_id != session.session_id || body.client_id != session.client_id {
+            return Err(HandshakeError::Mismatch("taint is for another session"));
+        }
+        if !within_skew(body.timestamp_ms, now_ms) {
+            return Err(HandshakeError::ClockSkew);
+        }
+        Ok(body.taint == TaintState::Tainted)
     }
 
     /// Admits one request. `tool` and `scope` come from the shield's own parse

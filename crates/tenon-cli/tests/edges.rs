@@ -110,10 +110,12 @@ async fn a_write_cancelled_while_held_never_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_proxy_relays_its_holds_through_the_first() {
-    let first = Bridge::start("127.0.0.1:0".parse().unwrap(), Vec::new())
+    let state = tempfile::tempdir().unwrap();
+    let token = state.path().join("bridge.token");
+    let first = Bridge::start("127.0.0.1:0".parse().unwrap(), Vec::new(), &token)
         .await
         .unwrap();
-    let second = Bridge::start(first.address().unwrap(), Vec::new())
+    let second = Bridge::start(first.address().unwrap(), Vec::new(), &token)
         .await
         .unwrap();
     let mut events = first.subscribe();
@@ -129,10 +131,12 @@ async fn a_second_proxy_relays_its_holds_through_the_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_whose_asker_gave_up_is_withdrawn() {
-    let first = Bridge::start("127.0.0.1:0".parse().unwrap(), Vec::new())
+    let state = tempfile::tempdir().unwrap();
+    let token = state.path().join("bridge.token");
+    let first = Bridge::start("127.0.0.1:0".parse().unwrap(), Vec::new(), &token)
         .await
         .unwrap();
-    let second = Bridge::start(first.address().unwrap(), Vec::new())
+    let second = Bridge::start(first.address().unwrap(), Vec::new(), &token)
         .await
         .unwrap();
     let mut events = first.subscribe();

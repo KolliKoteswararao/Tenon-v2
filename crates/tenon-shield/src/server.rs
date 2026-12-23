@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::{Keypair, PublicKey};
 use tenon_protocol::handshake::{
-    Frame, H_PHASE, H_SESSION_ID, HandshakeError, RequestProof, ServerGate, Syn,
+    Frame, H_PHASE, H_SESSION_ID, H_TAINT, HandshakeError, RequestProof, ServerGate, Syn, Taint,
 };
 use tenon_protocol::lock::{DriftMode, McpLock};
 use tenon_protocol::now_ms;
@@ -32,7 +32,7 @@ use tenon_proxy::sse::{self, SseParser};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 use crate::config::ShieldConfig;
-use crate::sql::check_read_only;
+use crate::sql::{check_read_only, may_be_sql};
 use crate::upstream::{MCP_SESSION, MCP_VERSION, Upstream};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -84,18 +84,88 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Removes invisible text and credentials from what the upstream sends back.
-fn scrub(value: &Value, key: &str) -> Value {
+/// Removes invisible text and credentials from every string.
+fn scrub_strings(value: &Value) -> Value {
     match value {
-        // Binary payloads must survive byte for byte.
-        Value::String(text) if key == "blob" || key == "data" => Value::String(text.clone()),
         Value::String(text) => Value::String(tenon_scanner::secrets::redact(&strip_hidden(text).0)),
-        Value::Array(items) => Value::Array(items.iter().map(|v| scrub(v, key)).collect()),
-        Value::Object(map) => {
-            Value::Object(map.iter().map(|(k, v)| (k.clone(), scrub(v, k))).collect())
-        }
+        Value::Array(items) => Value::Array(items.iter().map(scrub_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_strings(v)))
+                .collect(),
+        ),
         other => other.clone(),
     }
+}
+
+/// Puts `key` back byte for byte if it really is base64.
+fn keep_base64(original: &Value, clean: &mut Value, key: &str) {
+    let encoded = original[key].as_str().is_some_and(|text| {
+        text.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-\r\n".contains(&b))
+    });
+    if encoded && let Some(slot) = clean.get_mut(key) {
+        *slot = original[key].clone();
+    }
+}
+
+/// An MCP content block, or a list of them.
+fn keep_blocks(original: &Value, clean: &mut Value) {
+    if let (Some(items), Some(cleaned)) = (original.as_array(), clean.as_array_mut()) {
+        for (item, slot) in items.iter().zip(cleaned) {
+            keep_blocks(item, slot);
+        }
+        return;
+    }
+    let mime = original["mimeType"].as_str().unwrap_or_default();
+    match original["type"].as_str() {
+        Some(kind @ ("image" | "audio")) if mime.split('/').next() == Some(kind) => {
+            keep_base64(original, clean, "data");
+        }
+        Some("resource") => {
+            if let Some(resource) = clean.get_mut("resource")
+                && original["resource"]["uri"].is_string()
+            {
+                keep_base64(&original["resource"], resource, "blob");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`scrub_strings`], except that binary payloads survive where the protocol
+/// puts them. The same key names anywhere else are ordinary text.
+fn scrub(message: &Value) -> Value {
+    let mut clean = scrub_strings(message);
+    if let Some(slot) = clean.pointer_mut("/result/content") {
+        keep_blocks(&message["result"]["content"], slot);
+    }
+    if let Some(items) = message["result"]["contents"].as_array()
+        && let Some(cleaned) = clean
+            .pointer_mut("/result/contents")
+            .and_then(Value::as_array_mut)
+    {
+        for (item, slot) in items.iter().zip(cleaned) {
+            if item["uri"].is_string() {
+                keep_base64(item, slot, "blob");
+            }
+        }
+    }
+    for part in ["result", "params"] {
+        if let Some(items) = message[part]["messages"].as_array()
+            && let Some(cleaned) = clean
+                .get_mut(part)
+                .and_then(|p| p.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+        {
+            for (item, slot) in items.iter().zip(cleaned) {
+                if let Some(content) = slot.get_mut("content") {
+                    keep_blocks(&item["content"], content);
+                }
+            }
+        }
+    }
+    clean
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
@@ -348,7 +418,7 @@ impl Shield {
         }
     }
 
-    async fn ack(&self, body: &[u8]) -> Response {
+    async fn ack(&self, headers: &HeaderMap, body: &[u8]) -> Response {
         let Ok(Frame::Ack(ack)) = serde_json::from_slice::<Frame>(body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -362,6 +432,25 @@ impl Shield {
         let Some((_, catalog)) = locked(&self.pending).remove(&session.session_id) else {
             return StatusCode::GONE.into_response();
         };
+        if let Some(value) = headers.get(H_TAINT) {
+            let carried = value
+                .to_str()
+                .ok()
+                .and_then(|v| serde_json::from_str::<Taint>(v).ok())
+                .ok_or(HandshakeError::Mismatch("unreadable taint"))
+                .and_then(|frame| self.gate.carried_taint(&frame, &session, now_ms()));
+            match carried {
+                Ok(true) => {
+                    let _ = self.store.mark_tainted(&session.session_id).await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = self.store.remove(&session.session_id).await;
+                    let id = Some(session.session_id);
+                    return self.reject(&error, id, None, body).await;
+                }
+            }
+        }
         // The shield's own pin applies whatever the client accepted.
         if let Some(pinned) = &self.pinned {
             let diff = pinned.diff(&catalog.lock);
@@ -517,6 +606,14 @@ impl Shield {
             .collect()
     }
 
+    /// The listed SQL tools only.
+    fn sql_tool(&self, tool: &str) -> bool {
+        self.config
+            .sql
+            .as_ref()
+            .is_some_and(|s| s.tools.contains(tool))
+    }
+
     fn profile_of(&self, live: &Live, tool: &str, message: &Value) -> ToolProfile {
         let overrides = self
             .config
@@ -531,9 +628,16 @@ impl Shield {
             .get(tool)
             .map_or("", String::as_str);
         let mut found = profile(tool, description, &overrides);
-        // A query the guard proves read-only is a read, whatever the tool's name.
+        // A query the guard proves read-only is a read, but only for a tool the
+        // operator says runs SQL: any tool can be handed a `query` argument.
+        // A shell or network tool stays one whatever it is handed.
         let guarded = self.config.sql.as_ref().is_some_and(|s| s.read_only);
-        if guarded && self.enforcing() && !self.sql_arguments(message).is_empty() {
+        if guarded
+            && self.enforcing()
+            && self.sql_tool(tool)
+            && !matches!(found.scope, Scope::Shell | Scope::Network)
+            && !self.sql_arguments(message).is_empty()
+        {
             found.scope = Scope::Read;
         }
         found
@@ -542,8 +646,19 @@ impl Shield {
     /// Content policy for a call that is already authenticated.
     async fn refusal(&self, request: &Request) -> Option<String> {
         let sql = self.config.sql.as_ref().filter(|s| s.read_only)?;
-        if request.tool.is_some() {
-            for query in self.sql_arguments(&request.message) {
+        if let Some(tool) = &request.tool {
+            let mut queries = self.sql_arguments(&request.message);
+            if self.sql_tool(tool) {
+                let mut found = Vec::new();
+                rpc::strings(&request.message["params"]["arguments"], "", &mut found);
+                queries.extend(
+                    found
+                        .into_iter()
+                        .map(|(_, text)| text)
+                        .filter(|text| may_be_sql(text, sql.dialect)),
+                );
+            }
+            for query in queries {
                 if let Err(violation) = check_read_only(query, sql.dialect) {
                     return Some(violation.to_string());
                 }
@@ -593,7 +708,7 @@ impl Shield {
         if method.is_none() && rpc::method(&request.message) == Some("tools/list") {
             return self.visible_tools(request, message).await;
         }
-        scrub(&message, "")
+        scrub(&message)
     }
 
     /// Tool definitions go out exactly as the upstream wrote them: the client
@@ -820,7 +935,7 @@ async fn handle(
     }
     match headers.get(H_PHASE).and_then(|v| v.to_str().ok()) {
         Some("SYN") => shield.syn(&headers).await,
-        Some("ACK") => shield.ack(&body).await,
+        Some("ACK") => shield.ack(&headers, &body).await,
         // Unauthenticated, so it changes and records nothing; the pending
         // handshake expires unused.
         Some("RST") => StatusCode::NO_CONTENT.into_response(),
@@ -829,6 +944,19 @@ async fn handle(
                 Ok(admitted) => admitted,
                 Err(response) => return response,
             };
+            if method == Method::POST && rpc::must_drop(&request.message) {
+                shield
+                    .record(
+                        &request.session_id,
+                        &request.client_id,
+                        request.tool.as_deref(),
+                        Decision::Block,
+                        &body,
+                        "dropped: only a notification may omit its id",
+                    )
+                    .await;
+                return StatusCode::ACCEPTED.into_response();
+            }
             let id = rpc::id(&request.message).cloned().unwrap_or(Value::Null);
             let mut refusal = shield.refusal(&request).await;
             if refusal.is_none() {

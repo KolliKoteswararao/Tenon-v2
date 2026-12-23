@@ -34,7 +34,7 @@ const NETWORK_WORDS: &[&str] = &[
 ];
 
 /// Splits `write_file`, `writeFile` and `fs.write-file` into words.
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut boundary = true;
     let mut lower = false;

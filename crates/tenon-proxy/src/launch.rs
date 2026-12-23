@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tenon_protocol::crypto::PublicKey;
-use tenon_protocol::lock::{LockDiff, McpLock, ToolsStatus};
+use tenon_protocol::lock::{DriftMode, LockDiff, McpLock, Surface, ToolsStatus};
 use tenon_protocol::receipt::ReceiptLog;
 
 use crate::bridge::Bridge;
-use crate::config::{Policy, ServerSpec, load_servers, spec_from_command};
+use crate::config::{Policy, ServerSpec, dashboard_origins, load_servers, spec_from_command};
 use crate::engine::{Engine, Options};
 use crate::keys;
 use crate::paths::Sandbox;
@@ -104,15 +104,19 @@ fn identity(
     }))
 }
 
-async fn bridge(policy: &Policy, choice: Option<&str>) -> std::sync::Arc<Bridge> {
+async fn bridge(policy: &Policy, choice: Option<&str>, state: &Path) -> std::sync::Arc<Bridge> {
     let address = choice.unwrap_or(&policy.proxy.bridge);
     if address == "off" {
         return Bridge::disabled();
     }
     let started = match address.parse() {
-        Ok(address) => Bridge::start(address, policy.proxy.allowed_origins.clone())
-            .await
-            .map_err(|e| e.to_string()),
+        Ok(address) => {
+            let environment = std::env::var("TENON_DASHBOARD_ORIGIN").ok();
+            let origins = dashboard_origins(environment.as_deref(), &policy.proxy.allowed_origins);
+            Bridge::start(address, origins, &state.join("bridge.token"))
+                .await
+                .map_err(|e| e.to_string())
+        }
         Err(_) => Err("not an IP:port".into()),
     };
     started.unwrap_or_else(|error| {
@@ -178,6 +182,16 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
     let root = policy_dir.join(&policy.sandbox.workspace_root);
     let sandbox = Sandbox::new(&root, &policy.sandbox.deny_paths)
         .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
+    let read_roots: Vec<PathBuf> = policy
+        .sandbox
+        .allow_read_roots
+        .iter()
+        .map(|r| match r.starts_with('~') {
+            true => PathBuf::from(r),
+            false => policy_dir.join(r),
+        })
+        .collect();
+    let sandbox = sandbox.with_read_roots(&read_roots);
     let state = policy_dir.join(".tenon");
     let receipts = keys::load_or_create(&state.join("receipts.key")).and_then(|key| {
         ReceiptLog::open(&state.join("receipts.db"), key).map_err(|e| e.to_string())
@@ -205,7 +219,7 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
         overrides: policy.overrides(),
         pinned,
         quarantined,
-        bridge: bridge(&policy, args.bridge.as_deref()).await,
+        bridge: bridge(&policy, args.bridge.as_deref(), &state).await,
         receipts,
         hold_timeout: Duration::from_secs(policy.proxy.hold_timeout_secs),
     };
@@ -242,32 +256,73 @@ async fn call(
     }
 }
 
-async fn live_tools(spec: &ServerSpec) -> Result<McpLock, String> {
-    let mut link = if spec.command.is_some() {
-        transport::stdio(spec)
-    } else {
-        transport::http(spec)
+/// Every page of a list method.
+async fn pages(link: &mut Link, method: &str, field: &str) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut params = json!({});
+    for page in 1..=100 {
+        let result = call(link, page, method, params).await?;
+        items.extend(result[field].as_array().cloned().unwrap_or_default());
+        match result.get("nextCursor") {
+            Some(next) if !next.is_null() => params = json!({"cursor": next}),
+            _ => return Ok(items),
+        }
     }
-    .map_err(|e| e.to_string())?;
+    Err(format!("{method} has too many pages"))
+}
+
+/// Greets a server and reads what it would put in front of the model. Tools are
+/// read only when `tools` is set.
+async fn greet(link: &mut Link, tools: bool) -> Result<(Vec<Value>, Surface), String> {
     let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "tenon-lock", "version": env!("CARGO_PKG_VERSION")}});
-    call(&mut link, 0, "initialize", hello).await?;
+    let greeting = call(link, 0, "initialize", hello).await?;
     let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     link.to_server
         .send(ready)
         .await
         .map_err(|_| "the server exited".to_string())?;
-    let mut tools = Vec::new();
-    let mut params = json!({});
-    for page in 1..=100 {
-        let result = call(&mut link, page, "tools/list", params).await?;
-        tools.extend(result["tools"].as_array().cloned().unwrap_or_default());
-        match result.get("nextCursor") {
-            Some(next) if !next.is_null() => params = json!({"cursor": next}),
-            _ => return McpLock::from_tools(&tools).map_err(|e| e.to_string()),
-        }
+    let tools = match tools {
+        true => pages(link, "tools/list", "tools").await?,
+        false => Vec::new(),
+    };
+    let prompts = match greeting["capabilities"].get("prompts") {
+        Some(_) => pages(link, "prompts/list", "prompts").await?,
+        None => Vec::new(),
+    };
+    let surface = Surface::new(greeting["instructions"].as_str(), &prompts);
+    Ok((tools, surface.map_err(|e| e.to_string())?))
+}
+
+/// What one server says now. A shield vouches for its tool map itself.
+async fn live(
+    spec: &ServerSpec,
+    policy: &Policy,
+    policy_dir: &Path,
+    name: &str,
+) -> Result<(McpLock, Surface), String> {
+    let text = |e: transport::TransportError| e.to_string();
+    if let Some(shield) = identity(policy, policy_dir, name)? {
+        let tools = transport::shield_tools(spec, &shield).await.map_err(text)?;
+        let empty = McpLock::from_tools(&[]).map_err(|e| e.to_string())?;
+        let mut session =
+            transport::shielded(spec, shield, empty, DriftMode::Quarantine, Mode::Audit)
+                .await
+                .map_err(text)?;
+        let (_, surface) = greet(&mut session.link, false).await?;
+        return Ok((tools, surface));
     }
-    Err("tools/list has too many pages".into())
+    let mut link = if spec.command.is_some() {
+        transport::stdio(spec)
+    } else {
+        transport::http(spec)
+    }
+    .map_err(text)?;
+    let (tools, surface) = greet(&mut link, true).await?;
+    Ok((
+        McpLock::from_tools(&tools).map_err(|e| e.to_string())?,
+        surface,
+    ))
 }
 
 /// Connects to every configured server and pins what it says now. Any failure
@@ -281,13 +336,12 @@ pub async fn capture(config: &Path, policy: &Path) -> Result<McpLock, String> {
     }
     let mut lock = McpLock::from_tools(&[]).map_err(|e| e.to_string())?;
     for (name, spec) in servers {
-        let live = match identity(&policy, &policy_dir, &name)? {
-            Some(identity) => transport::shield_tools(&spec, &identity)
-                .await
-                .map_err(|e| e.to_string()),
-            None => live_tools(&spec).await,
+        let (live, surface) = live(&spec, &policy, &policy_dir, &name)
+            .await
+            .map_err(|e| format!("server `{name}`: {e}"))?;
+        if surface != Surface::default() {
+            lock.surfaces.insert(name.clone(), surface);
         }
-        .map_err(|e| format!("server `{name}`: {e}"))?;
         for (tool, hash) in &live.tools {
             lock.tools
                 .entry(tool.clone())
@@ -305,6 +359,8 @@ pub async fn capture(config: &Path, policy: &Path) -> Result<McpLock, String> {
 pub struct ServerDiff {
     pub launch: Vec<String>,
     pub tools: LockDiff,
+    /// Changes to instructions and prompts, in words.
+    pub surface: Vec<String>,
 }
 
 /// What `tenon lock` would change, per server. Servers with no difference are
@@ -323,16 +379,17 @@ pub async fn diff(
             ..ServerDiff::default()
         };
         if difference.launch.is_empty() {
-            let live = match identity(&policy, &policy_dir, &name)? {
-                Some(identity) => transport::shield_tools(&spec, &identity)
-                    .await
-                    .map_err(|e| e.to_string()),
-                None => live_tools(&spec).await,
-            }
-            .map_err(|e| format!("server `{name}`: {e}"))?;
+            let (live, surface) = live(&spec, &policy, &policy_dir, &name)
+                .await
+                .map_err(|e| format!("server `{name}`: {e}"))?;
             difference.tools = lock.for_server(&name).diff(&live);
+            let pinned = lock.surfaces.get(&name).cloned().unwrap_or_default();
+            difference.surface = pinned.diff(&surface);
         }
-        if !difference.launch.is_empty() || !difference.tools.is_empty() {
+        if !difference.launch.is_empty()
+            || !difference.tools.is_empty()
+            || !difference.surface.is_empty()
+        {
             found.insert(name, difference);
         }
     }

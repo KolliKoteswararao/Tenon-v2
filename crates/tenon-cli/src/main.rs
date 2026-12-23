@@ -270,6 +270,9 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 for tool in &change.tools.changed {
                     println!("{name}: ~ {} ({})", tool.tool, tool.fields.join(", "));
                 }
+                for line in &change.surface {
+                    println!("{name}: ~ {}", tenon_proxy::policy::visible(line));
+                }
             }
             Ok(ExitCode::FAILURE)
         }

@@ -4,15 +4,42 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use icu_normalizer::ComposingNormalizerBorrowed;
+use tenon_protocol::sanitize::is_hidden;
+
 /// `.tenon` holds the gateway's own keys and receipts.
 pub const DEFAULT_DENY: &[&str] = &[
     ".env",
     ".ssh",
     ".aws",
     ".bashrc",
+    ".bash_profile",
+    ".profile",
     ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    "profile.ps1",
+    "microsoft.powershell_profile.ps1",
+    ".npmrc",
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".kube",
+    ".docker",
+    ".config/gcloud",
     ".git/hooks",
     ".tenon",
+];
+
+/// Files that decide what the gateway and the agent are allowed to do. They may
+/// be read, never written: an agent that can edit them can switch this off.
+pub const CONTROL_FILES: &[&str] = &[
+    "tenon.toml",
+    "mcp-lock.json",
+    ".mcp.json",
+    ".cursor",
+    ".claude",
+    ".git/config",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,18 +50,26 @@ pub enum PathViolation {
     Sensitive(String),
     #[error("path `{0}` cannot be resolved safely")]
     Unresolvable(String),
+    #[error("path `{0}` names a network share or device")]
+    Network(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub path: PathBuf,
     pub inside_workspace: bool,
+    /// Under a folder `allow_read_roots` approves.
+    pub inside_read_root: bool,
+    /// One of [`CONTROL_FILES`].
+    pub control: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf,
     deny: Vec<Vec<String>>,
+    control: Vec<Vec<String>>,
+    read_roots: Vec<PathBuf>,
 }
 
 /// Removes the `\\?\` prefix Windows canonicalisation adds.
@@ -52,13 +87,58 @@ fn plain(path: PathBuf) -> PathBuf {
 /// The name the filesystem would act on. Windows ignores trailing dots and
 /// spaces and treats `name:stream` as `name`; macOS and Windows ignore case.
 fn normal_name(part: &str) -> String {
-    let part = if cfg!(windows) {
-        let part = part.split(':').next().unwrap_or(part);
-        part.trim_end_matches(['.', ' '])
+    let folded = fold(part);
+    if cfg!(windows) {
+        let name = folded.split(':').next().unwrap_or(&folded);
+        name.trim_end_matches(['.', ' ']).to_string()
     } else {
-        part
-    };
-    part.to_lowercase()
+        folded
+    }
+}
+
+/// Compatibility normalisation and case folding, so that `.\u{17f}sh` (which
+/// APFS opens as `.ssh`) or a fullwidth spelling is judged as what it can name.
+/// Upper then lower case folds letters that lowercasing alone leaves apart.
+fn fold(part: &str) -> String {
+    let nfkc = ComposingNormalizerBorrowed::new_nfkc();
+    let visible: String = part.chars().filter(|c| !is_hidden(*c)).collect();
+    let cased = nfkc.normalize(&visible).to_uppercase().to_lowercase();
+    nfkc.normalize(&cased).into_owned()
+}
+
+/// `\\server\share`, `//server/share` and `\\.\device`. Merely looking one up
+/// sends the user's credentials to the named host, so this is decided from the
+/// text alone. `\\?\C:\` is a local drive, as Windows itself writes it.
+fn is_network(path: &str) -> bool {
+    let separator = |c: char| c == '/' || c == '\\';
+    let mut chars = path.chars();
+    if path.len() < 3
+        || !chars.next().is_some_and(separator)
+        || !chars.next().is_some_and(separator)
+    {
+        return false;
+    }
+    let verbatim_drive = path.strip_prefix(r"\\?\").is_some_and(|rest| {
+        let mut rest = rest.chars();
+        rest.next().is_some_and(|c| c.is_ascii_alphabetic()) && rest.next() == Some(':')
+    });
+    !verbatim_drive
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// `~` and `~/x` as a shell reads them.
+fn expand_home(path: &str) -> Option<PathBuf> {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home().map(|h| h.join(rest.trim_start_matches(['/', '\\'])))
+        }
+        _ => None,
+    }
 }
 
 fn names(path: &str) -> Vec<String> {
@@ -83,7 +163,23 @@ impl Sandbox {
         Ok(Self {
             root: plain(root.canonicalize()?),
             deny: all,
+            control: CONTROL_FILES.iter().map(|c| names(c)).collect(),
+            read_roots: Vec::new(),
         })
+    }
+
+    /// Folders outside the workspace that a tainted session may still read.
+    /// One that cannot be resolved approves nothing.
+    pub fn with_read_roots(mut self, roots: &[PathBuf]) -> Self {
+        for root in roots {
+            let text = root.to_string_lossy();
+            let path = expand_home(&text).unwrap_or_else(|| root.clone());
+            match (!is_network(&text)).then(|| path.canonicalize()) {
+                Some(Ok(path)) => self.read_roots.push(plain(path)),
+                _ => eprintln!("tenon: allow_read_roots: ignoring {text}"),
+            }
+        }
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -91,14 +187,7 @@ impl Sandbox {
     }
 
     fn is_sensitive(&self, parts: &[String]) -> bool {
-        self.deny.iter().any(|pattern| {
-            parts.windows(pattern.len()).any(|window| {
-                window
-                    .iter()
-                    .zip(pattern)
-                    .all(|(name, p)| matches_name(p, name))
-            })
-        })
+        contains(&self.deny, parts)
     }
 
     /// Checks a path argument. `raw` may be relative, `~`-prefixed or a
@@ -117,10 +206,22 @@ impl Sandbox {
         if climbs(raw) {
             return Err(PathViolation::Traversal(raw.to_string()));
         }
-        let decoded = if raw.starts_with("file:") {
-            url::Url::parse(raw)
+        if is_network(raw) {
+            return Err(PathViolation::Network(raw.to_string()));
+        }
+        let decoded = if raw
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+        {
+            let url = url::Url::parse(raw).map_err(|_| unresolvable())?;
+            if url
+                .host_str()
+                .is_some_and(|h| !h.is_empty() && h != "localhost")
+            {
+                return Err(PathViolation::Network(raw.to_string()));
+            }
+            url.to_file_path()
                 .ok()
-                .and_then(|u| u.to_file_path().ok())
                 .ok_or_else(unresolvable)?
                 .to_string_lossy()
                 .into_owned()
@@ -130,21 +231,19 @@ impl Sandbox {
         if climbs(&decoded) {
             return Err(PathViolation::Traversal(raw.to_string()));
         }
+        if is_network(&decoded) {
+            return Err(PathViolation::Network(raw.to_string()));
+        }
         if self.is_sensitive(&names(&decoded)) {
             return Err(PathViolation::Sensitive(raw.to_string()));
         }
 
-        let home = || {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-        };
-        let path = match decoded.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => home()
-                .ok_or_else(unresolvable)?
-                .join(rest.trim_start_matches(['/', '\\'])),
-            _ => self.root.join(&decoded),
-        };
+        let home_relative = expand_home(&decoded);
+        // As written, for a relative path: `.claude` may itself be a link.
+        let written_control = home_relative.is_none()
+            && !Path::new(&decoded).has_root()
+            && contains(&self.control, &names(&decoded));
+        let path = home_relative.unwrap_or_else(|| self.root.join(&decoded));
 
         let mut existing = path.as_path();
         let mut rest = Vec::new();
@@ -168,11 +267,35 @@ impl Sandbox {
         if self.is_sensitive(&parts) {
             return Err(PathViolation::Sensitive(raw.to_string()));
         }
+        let inside_workspace = within(&resolved, &self.root);
+        // Inside the workspace only its own folders count: a workspace can
+        // itself live under `.claude/worktrees`.
+        let skipped = if inside_workspace {
+            self.root
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        } else {
+            0
+        };
         Ok(Resolved {
-            inside_workspace: within(&resolved, &self.root),
+            control: written_control || contains(&self.control, &parts[skipped..]),
+            inside_read_root: self.read_roots.iter().any(|r| within(&resolved, r)),
+            inside_workspace,
             path: resolved,
         })
     }
+}
+
+fn contains(patterns: &[Vec<String>], parts: &[String]) -> bool {
+    patterns.iter().any(|pattern| {
+        parts.windows(pattern.len()).any(|window| {
+            window
+                .iter()
+                .zip(pattern)
+                .all(|(name, p)| matches_name(p, name))
+        })
+    })
 }
 
 fn within(path: &Path, root: &Path) -> bool {

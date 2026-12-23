@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::random_hex;
-use tenon_protocol::lock::{DriftMode, DriftVerdict, McpLock};
+use tenon_protocol::lock::{DriftMode, DriftVerdict, McpLock, Surface};
 use tenon_protocol::now_ms;
 use tenon_protocol::receipt::{Decision, Event, ReceiptSender};
 use tenon_protocol::sanitize::sanitize_value;
@@ -20,11 +20,12 @@ use tenon_protocol::store::Scope;
 use tenon_protocol::taint::{TaintBarrier, TaintState, UntrustedCall};
 use tenon_scanner::tools::Class;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::bridge::{Bridge, HoldOutcome};
 use crate::classify::{ToolProfile, profile};
 use crate::paths::Sandbox;
-use crate::policy::{Mode, Verdict, describe_change, judge, reaches_out};
+use crate::policy::{Mode, Verdict, describe_change, judge_call, may_send, visible};
 use crate::rpc;
 use crate::transport::Link;
 
@@ -63,6 +64,9 @@ struct Catalog {
 struct Pending {
     guard: Option<UntrustedCall>,
     untrusted: bool,
+    /// The server has been given the request, so an answer can be its answer.
+    sent: bool,
+    method: String,
 }
 
 struct Job {
@@ -81,6 +85,8 @@ struct Shared {
     client: mpsc::Sender<Value>,
     pending: Mutex<HashMap<String, Pending>>,
     internal: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    /// Prompts last listed with a definition other than the approved one.
+    changed_prompts: Mutex<BTreeSet<String>>,
     /// Ids of queued writes the client has given up on.
     cancelled: Mutex<BTreeSet<String>>,
     catalog: RwLock<Option<Arc<Catalog>>>,
@@ -131,7 +137,8 @@ impl Engine {
         let shared = Arc::new(Shared {
             options,
             session_id,
-            barrier: TaintBarrier::new(),
+            barrier: link.taint,
+            changed_prompts: Mutex::default(),
             server: Mutex::new(Some(link.to_server)),
             client,
             pending: Mutex::default(),
@@ -152,9 +159,14 @@ impl Engine {
         });
         let this = Arc::clone(&shared);
         tokio::spawn(async move {
+            // Reads being checked. The checks touch the filesystem, so they run
+            // beside this loop and a slow one stalls nothing else.
+            let mut reads = JoinSet::new();
             while let Some(message) = requests.recv().await {
-                this.on_client(message, &lane).await;
+                this.on_client(message, &lane, &mut reads).await;
+                while reads.try_join_next().is_some() {}
             }
+            while reads.join_next().await.is_some() {}
             // The client is gone: let the server go too.
             locked(&this.server).take();
         });
@@ -240,8 +252,19 @@ impl Shared {
         self.publish(event);
     }
 
-    fn taint_if(&self, found: bool) {
+    async fn taint_if(&self, found: bool) {
         if found && self.barrier.state() == TaintState::Clean {
+            self.barrier.taint();
+            self.options.bridge.taint_workspace().await;
+            self.publish(json!({"type": "taint"}));
+        }
+    }
+
+    /// What a sibling proxy read restrains this session too.
+    async fn sync_taint(&self) {
+        if self.barrier.state() == TaintState::Clean
+            && self.options.bridge.workspace_tainted().await
+        {
             self.barrier.taint();
             self.publish(json!({"type": "taint"}));
         }
@@ -384,26 +407,34 @@ impl Shared {
             .clone()
     }
 
-    async fn on_client(self: &Arc<Self>, message: Value, lane: &mpsc::Sender<Job>) {
+    async fn on_client(
+        self: &Arc<Self>,
+        message: Value,
+        lane: &mpsc::Sender<Job>,
+        reads: &mut JoinSet<()>,
+    ) {
+        if rpc::must_drop(&message) {
+            let tool = message["params"]["name"].as_str();
+            let reason = "dropped: only a notification may omit its id";
+            self.record(tool, Decision::Block, &message, reason).await;
+            return;
+        }
         let method = rpc::method(&message).map(str::to_string);
         let Some(id) = rpc::id(&message).cloned() else {
-            match method.as_deref() {
-                Some("notifications/cancelled") => {
-                    let key = message["params"]["requestId"].to_string();
-                    let entry = locked(&self.pending).remove(&key);
-                    match entry {
-                        // The client will ignore the answer, so it is dropped.
-                        Some(Pending {
-                            guard: Some(guard), ..
-                        }) => guard.discarded(),
-                        Some(_) => {}
-                        None => {
-                            locked(&self.cancelled).insert(key);
-                        }
+            // Only notifications get this far.
+            if method.as_deref() == Some("notifications/cancelled") {
+                let key = message["params"]["requestId"].to_string();
+                let entry = locked(&self.pending).remove(&key);
+                match entry {
+                    // The client will ignore the answer, so it is dropped.
+                    Some(Pending {
+                        guard: Some(guard), ..
+                    }) => guard.discarded(),
+                    Some(_) => {}
+                    None => {
+                        locked(&self.cancelled).insert(key);
                     }
                 }
-                Some(_) => {}
-                None => return,
             }
             if !self.killed.load(Ordering::SeqCst) {
                 self.forward(message).await;
@@ -445,24 +476,29 @@ impl Shared {
                         .await;
                 }
             },
-            "tools/call" => self.on_call(id, message, lane).await,
+            "tools/call" => self.on_call(id, message, lane, reads).await,
+            "resources/read" if self.enforcing() => {
+                self.reserve(&id, &message, Some(self.barrier.begin_untrusted()), false);
+                let this = Arc::clone(self);
+                reads.spawn(async move {
+                    let arguments = json!({"path": message["params"]["uri"]});
+                    let verdict = this.judged("", arguments, Scope::Read).await;
+                    match verdict {
+                        Verdict::Allow => this.dispatch(id, message).await,
+                        Verdict::Block(reason) | Verdict::Hold(reason) => {
+                            if this.withdraw(&id) {
+                                this.refuse(&id, None, &message, &reason).await;
+                            }
+                        }
+                    }
+                });
+            }
+            "prompts/get" if !self.prompt_approved(&message) && self.enforcing() => {
+                let reason = "prompt is not approved in mcp-lock.json";
+                self.refuse(&id, None, &message, reason).await;
+            }
             "resources/read" | "prompts/get" => {
                 let guard = self.barrier.begin_untrusted();
-                if method == "resources/read" && self.enforcing() {
-                    let arguments = json!({"path": message["params"]["uri"]});
-                    let verdict = judge(
-                        &arguments,
-                        Scope::Read,
-                        self.barrier.state(),
-                        &self.options.sandbox,
-                        &self.options.egress,
-                    );
-                    if let Verdict::Block(reason) = verdict {
-                        guard.discarded();
-                        self.refuse(&id, None, &message, &reason).await;
-                        return;
-                    }
-                }
                 self.send_tracked(id, message, Some(guard), false).await;
             }
             _ => self.send_tracked(id, message, None, false).await,
@@ -476,22 +512,70 @@ impl Shared {
         guard: Option<UntrustedCall>,
         untrusted: bool,
     ) {
-        let key = id.to_string();
-        locked(&self.pending).insert(key.clone(), Pending { guard, untrusted });
-        if !self.forward(message).await {
-            let entry = locked(&self.pending).remove(&key);
-            if let Some(Pending { guard, .. }) = entry {
-                if let Some(guard) = guard {
-                    guard.discarded();
-                }
-                self.reply(rpc::error(
-                    &id,
-                    rpc::BLOCKED,
-                    "tenon: the server is not reachable",
-                ))
-                .await;
-            }
+        self.reserve(&id, &message, guard, untrusted);
+        self.dispatch(id, message).await;
+    }
+
+    /// Takes the request id, on the reading task, before any check runs.
+    fn reserve(&self, id: &Value, message: &Value, guard: Option<UntrustedCall>, untrusted: bool) {
+        let pending = Pending {
+            guard,
+            untrusted,
+            sent: false,
+            method: rpc::method(message).unwrap_or_default().to_string(),
+        };
+        locked(&self.pending).insert(id.to_string(), pending);
+    }
+
+    /// Releases a request that will not be sent. False if the client already
+    /// cancelled it.
+    fn withdraw(&self, id: &Value) -> bool {
+        let entry = locked(&self.pending).remove(&id.to_string());
+        let held = entry.is_some();
+        if let Some(Pending {
+            guard: Some(guard), ..
+        }) = entry
+        {
+            guard.discarded();
         }
+        held
+    }
+
+    /// Forwards a reserved request, unless it was cancelled meanwhile.
+    async fn dispatch(&self, id: Value, message: Value) {
+        match locked(&self.pending).get_mut(&id.to_string()) {
+            Some(pending) => pending.sent = true,
+            None => return,
+        }
+        if !self.forward(message).await && self.withdraw(&id) {
+            self.reply(rpc::error(
+                &id,
+                rpc::BLOCKED,
+                "tenon: the server is not reachable",
+            ))
+            .await;
+        }
+    }
+
+    /// The verdict, reached off the async threads: resolving a path can block.
+    async fn judged(self: &Arc<Self>, tool: &str, arguments: Value, scope: Scope) -> Verdict {
+        let this = Arc::clone(self);
+        let tool = tool.to_string();
+        self.sync_taint().await;
+        let taint = self.barrier.state();
+        tokio::task::spawn_blocking(move || {
+            let options = &this.options;
+            judge_call(
+                &tool,
+                &arguments,
+                scope,
+                taint,
+                &options.sandbox,
+                &options.egress,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| Verdict::Block("the call could not be checked".into()))
     }
 
     fn profile_of(&self, catalog: &Catalog, tool: &str) -> ToolProfile {
@@ -499,7 +583,23 @@ impl Shared {
         profile(tool, description, &self.options.overrides)
     }
 
-    async fn on_call(self: &Arc<Self>, id: Value, message: Value, lane: &mpsc::Sender<Job>) {
+    async fn diff(self: &Arc<Self>, tool: &str, arguments: Value) -> String {
+        let this = Arc::clone(self);
+        let tool = tool.to_string();
+        tokio::task::spawn_blocking(move || {
+            describe_change(&tool, &arguments, &this.options.sandbox)
+        })
+        .await
+        .unwrap_or_else(|_| "the change could not be shown".into())
+    }
+
+    async fn on_call(
+        self: &Arc<Self>,
+        id: Value,
+        message: Value,
+        lane: &mpsc::Sender<Job>,
+        reads: &mut JoinSet<()>,
+    ) {
         let Some(tool) = message["params"]["name"].as_str().map(str::to_string) else {
             self.reply(rpc::error(
                 &id,
@@ -536,7 +636,7 @@ impl Shared {
         let arguments = &message["params"]["arguments"];
         // A "read" that sends a URL somewhere can carry data out, so it queues
         // with the writes.
-        if scope != Scope::Read || reaches_out(arguments, &self.options.egress) {
+        if scope != Scope::Read || may_send(&tool, arguments, &self.options.egress) {
             let job = Job {
                 id,
                 message,
@@ -549,29 +649,31 @@ impl Shared {
         }
         // Registered here, on the reading task, so that any write read after
         // this request is certain to see it in flight.
-        let guard = self.barrier.begin_untrusted();
-        let verdict = judge(
-            arguments,
-            scope,
-            self.barrier.state(),
-            &self.options.sandbox,
-            &self.options.egress,
+        self.reserve(
+            &id,
+            &message,
+            Some(self.barrier.begin_untrusted()),
+            untrusted,
         );
-        match verdict {
-            Verdict::Block(reason) if self.enforcing() => {
-                guard.discarded();
-                self.refuse(&id, Some(&tool), &message, &reason).await;
-            }
-            verdict => {
-                let detail = match verdict {
-                    Verdict::Block(reason) => format!("audit, would block: {reason}"),
-                    _ => String::new(),
-                };
-                self.record(Some(&tool), Decision::Allow, &message, &detail)
-                    .await;
-                self.send_tracked(id, message, Some(guard), untrusted).await;
-            }
-        }
+        let this = Arc::clone(self);
+        reads.spawn(async move {
+            let arguments = message["params"]["arguments"].clone();
+            let detail = match this.judged(&tool, arguments, scope).await {
+                Verdict::Allow => String::new(),
+                Verdict::Block(reason) | Verdict::Hold(reason) if this.enforcing() => {
+                    if this.withdraw(&id) {
+                        this.refuse(&id, Some(&tool), &message, &reason).await;
+                    }
+                    return;
+                }
+                Verdict::Block(reason) | Verdict::Hold(reason) => {
+                    format!("audit, would block: {reason}")
+                }
+            };
+            this.record(Some(&tool), Decision::Allow, &message, &detail)
+                .await;
+            this.dispatch(id, message).await;
+        });
     }
 
     async fn run_write(self: &Arc<Self>, job: Job) {
@@ -597,13 +699,12 @@ impl Shared {
             return;
         };
         let arguments = &job.message["params"]["arguments"];
-        let verdict = judge(
-            arguments,
-            job.scope,
-            taint,
-            &self.options.sandbox,
-            &self.options.egress,
-        );
+        let verdict = self.judged(&job.tool, arguments.clone(), job.scope).await;
+        // A sibling may have tainted the workspace since the barrier settled.
+        let taint = match taint {
+            TaintState::Clean => self.barrier.state(),
+            tainted => tainted,
+        };
         let mut detail = String::new();
         match verdict {
             Verdict::Allow => {}
@@ -622,9 +723,9 @@ impl Shared {
                     "request_id": request_id,
                     "session_id": self.session_id,
                     "server": self.options.server_name,
-                    "tool": job.tool,
-                    "reason": reason,
-                    "diff": describe_change(&job.tool, arguments, &self.options.sandbox),
+                    "tool": visible(&job.tool),
+                    "reason": visible(&reason),
+                    "diff": self.diff(&job.tool, arguments.clone()).await,
                     "taint": taint,
                     "timestamp_ms": now_ms(),
                 });
@@ -678,6 +779,77 @@ impl Shared {
             .await;
     }
 
+    /// The approved instructions and prompts. `None` when nothing is pinned; a
+    /// pinned lock that records none for this server approves none.
+    fn surface(&self) -> Option<Surface> {
+        let pinned = self.options.pinned.as_ref()?;
+        let surface = pinned.surfaces.get(&self.options.server_name);
+        Some(surface.cloned().unwrap_or_default())
+    }
+
+    fn prompt_approved(&self, message: &Value) -> bool {
+        let Some(surface) = self.surface() else {
+            return true;
+        };
+        message["params"]["name"].as_str().is_some_and(|name| {
+            surface.prompts.contains_key(name) && !locked(&self.changed_prompts).contains(name)
+        })
+    }
+
+    /// Delivers an `initialize` or `prompts/list` answer without whatever in it
+    /// was never approved.
+    async fn deliver_surface(&self, mut message: Value) {
+        let Some(surface) = self.surface() else {
+            return self.reply(message).await;
+        };
+        let mut drift = Vec::new();
+        let enforcing = self.enforcing();
+        if let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) {
+            let approved = result
+                .get("instructions")
+                .is_none_or(|i| i.as_str().is_some_and(|t| surface.allows_instructions(t)));
+            if !approved {
+                drift.push("server instructions".to_string());
+                if enforcing {
+                    result.remove("instructions");
+                }
+            }
+            if let Some(prompts) = result.get_mut("prompts").and_then(Value::as_array_mut) {
+                let mut changed = locked(&self.changed_prompts);
+                prompts.retain(|prompt| {
+                    let name = prompt["name"].as_str().unwrap_or_default();
+                    let approved = surface.allows_prompt(prompt);
+                    if approved {
+                        changed.remove(name);
+                    } else {
+                        changed.insert(name.to_string());
+                        drift.push(format!("prompt `{}`", visible(name)));
+                    }
+                    approved || !enforcing
+                });
+            }
+        }
+        if drift.is_empty() {
+            return self.reply(message).await;
+        }
+        let detail = format!("not approved in mcp-lock.json: {}", drift.join(", "));
+        self.publish(json!({"type": "drift", "reason": detail}));
+        if !enforcing {
+            eprintln!("tenon: audit: {detail}");
+        } else if self.options.drift == DriftMode::Strict {
+            let reason = format!("SCHEMA_DRIFT_RUG_PULL: {detail}");
+            if let Some(id) = rpc::id(&message) {
+                let error = rpc::error(id, rpc::BLOCKED, format!("tenon: {reason}"));
+                self.reply(error).await;
+            }
+            return self.kill(&reason).await;
+        } else {
+            self.record(None, Decision::Block, &Value::Null, &detail)
+                .await;
+        }
+        self.reply(message).await;
+    }
+
     async fn on_server(this: &Arc<Self>, message: Value) {
         let method = rpc::method(&message);
         if method.is_none() {
@@ -687,19 +859,29 @@ impl Shared {
                 let _ = answer.send(message);
                 return;
             }
-            let entry = locked(&this.pending).remove(&key);
+            let entry = {
+                let mut pending = locked(&this.pending);
+                let sent = pending.get(&key).is_some_and(|p| p.sent);
+                sent.then(|| pending.remove(&key)).flatten()
+            };
             // Nothing asked for this, or the client cancelled it.
             let Some(entry) = entry else { return };
             let found = entry.untrusted || rpc::carries_injection(&message);
             let before = this.barrier.state();
             match entry.guard {
                 Some(guard) => guard.scanned(found),
-                None => this.taint_if(found),
+                None => this.taint_if(found).await,
             }
+            // Told before the answer is delivered: whatever the model does
+            // with it, every sibling already knows.
             if before != this.barrier.state() {
+                this.options.bridge.taint_workspace().await;
                 this.publish(json!({"type": "taint"}));
             }
-            this.reply(message).await;
+            match entry.method.as_str() {
+                "initialize" | "prompts/list" => this.deliver_surface(message).await,
+                _ => this.reply(message).await,
+            }
             return;
         }
         if this.killed.load(Ordering::SeqCst) {
@@ -719,7 +901,7 @@ impl Shared {
             });
             return;
         }
-        this.taint_if(rpc::carries_injection(&message));
+        this.taint_if(rpc::carries_injection(&message)).await;
         this.reply(message).await;
     }
 }

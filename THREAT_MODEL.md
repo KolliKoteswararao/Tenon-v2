@@ -70,8 +70,18 @@ In a tainted session in enforce mode:
 - writes inside the workspace are held for a person, with the full change shown;
 - reads inside the workspace still work, so the agent is not deadlocked.
 
-Protected paths (`.env`, `.ssh`, `.aws`, shell startup files, `.git/hooks`) and
-path traversal are refused in **any** session.
+Protected paths (`.env`, `.ssh`, `.aws`, `.npmrc`, `.netrc`,
+`.git-credentials`, `.kube`, `.docker`, `.config/gcloud`, shell and PowerShell
+profiles, `.git/hooks`) and path traversal are refused in **any** session, as are
+network paths (`\\host\share`, `//host`, `file://host`), before the filesystem
+is touched. Writes to the files that control the gateway or the agent
+(`tenon.toml`, `mcp-lock.json`, `.mcp.json`, `.cursor`, `.claude`,
+`.git/config`) are refused too. A tainted session cannot read outside the
+workspace unless the path is under `sandbox.allow_read_roots`.
+
+**Siblings share taint.** Proxies in one workspace that reach the same bridge
+tell each other: a tainted read through one server restrains writes through the
+others. They prove to each other that they hold the run's bridge secret.
 
 **The race.** Agents issue tool calls in parallel. A write sent just after an
 untrusted read would be judged while the session still looks clean. The proxy
@@ -85,17 +95,24 @@ nothing.
 
 ## (d) The SQL guard and the Origin/Host check
 
-**SQL** (`tenon shield`). The query is parsed for the configured dialect, not
+**SQL** (`tenon shield`). Only tools listed in `[sql] tools` are treated as SQL
+tools, and a shell or network tool is never downgraded to a read. The query is parsed for the configured dialect, not
 pattern-matched. Exactly one statement is allowed, and it must be a read. The
 whole tree is walked, so a modifying statement inside a CTE or subquery
 (`WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d`), `SELECT INTO`,
-row locks, listed side-effect functions, and MySQL executable comments are
-refused. What the parser cannot parse is refused.
+row locks, MySQL executable comments, `U&` identifiers, and every function not on
+a list of pure scalar and aggregate functions are refused. What the parser cannot
+parse is refused.
 
-It is a second layer, not your permission system. A function you defined with
-side effects passes unless it is on the built-in list. Only arguments named
-`sql`, `query` or `statement` are checked unless you list others. **Give the
-server a read-only database role.**
+It is a second layer, not your permission system. Your own functions are refused
+along with everything else unlisted. A function you defined under a listed
+name (an overload) still passes. Every text argument of a listed SQL tool that
+could be SQL is checked; for other tools, only arguments named `sql`, `query` or
+`statement`, or the names you list. **Give the server a read-only database
+role.**
+
+**Pinned text.** `mcp-lock.json` also pins each server's `instructions` and
+prompt definitions. What a prompt returns when fetched is not pinned.
 
 **Origin and Host.** `Host` must be an expected value, which defeats DNS
 rebinding. `Origin` is judged only when present: browsers send it, so a foreign
@@ -108,26 +125,34 @@ it. The check protects against web pages, not against local programs.
 
 - **Only MCP traffic.** An agent's built-in tools (its own shell, file editor,
   web fetch) do not pass through the proxy and are not restricted by it.
-- **Taint is per server session.** `tenon wrap` runs one proxy process per
-  server, each with its own taint state. Text read through a GitHub server does
-  not taint the session of a filesystem server.
+- **Shared taint needs the bridge.** One port serves one workspace. A second
+  workspace on the same port, or any proxy whose port is held by something that
+  cannot prove the secret, shares no taint and refuses `HOLD` calls. With
+  `--bridge off` nothing is shared. Shared taint is lost when every proxy of the
+  workspace has exited.
 - **Classification is heuristic.** Whether a tool reads outside input or writes
   is judged from its name and description. A tool that returns attacker text
   under an innocent name, with no recognizable instruction in it, does not taint
   the session. Override classes in `tenon.toml`.
-- **Reconnect clears taint.** By default a shield session ends after 30 minutes
-  idle or 2 hours in total. Restarting the server process gives a new, `CLEAN` session,
-  even though the model's context still holds what it read.
+- **Restart clears taint.** A shield session ends after 30 minutes idle or 2
+  hours in total by default. The proxy opens a new one and declares its own
+  taint. Taint that only the shield had noticed (for example from its own tool
+  class overrides) is not carried. Restarting the server process still gives a
+  `CLEAN` session, even though the model's context still holds what it read.
 - **No process sandbox.** A stdio server runs with your user's rights. Path
   checks judge the arguments, not what the server then does, and a link swapped
   between check and use is not caught.
 
 **Approvals**
 
-- **Any local program can answer a `HOLD`.** The bridge on `127.0.0.1:8789`
-  refuses foreign web origins, but a process on your machine sends no `Origin`
-  and needs no password. It also sees every event, including request ids. An
-  agent with an unrestricted shell outside the proxy could approve itself.
+- **A program running as you can answer a `HOLD`.** The bridge on
+  `127.0.0.1:8789` requires the per-run secret in `.tenon/bridge.token`, which
+  only your user can read, and refuses foreign web origins. Anything running as
+  your user can read that file, so an agent with an unrestricted shell outside
+  the proxy could still approve itself.
+- **The web dashboard is not yet connected.** The bridge now expects the secret
+  and the origin `http://127.0.0.1:4311` (or `TENON_DASHBOARD_ORIGIN`). The
+  dashboard in `apps/web` sends neither yet.
 
 **Scale**
 
