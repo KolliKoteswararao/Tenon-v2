@@ -1,12 +1,8 @@
-import { Upcoming } from "@/components/upcoming";
+import type { Metadata } from "next";
+import { Dashboard } from "@/components/dashboard/dashboard";
+
+export const metadata: Metadata = { title: "Dashboard · Tenon" };
 
 export default function Page() {
-  return (
-    <Upcoming
-      title="Dashboard"
-      phase={7}
-      will="stream your local proxy's tool calls and let you approve held ones"
-      today={{ href: "/#how-it-works", label: "Watch a simulated session" }}
-    />
-  );
+  return <Dashboard />;
 }

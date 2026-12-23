@@ -1,0 +1,67 @@
+"use client";
+
+import { useState } from "react";
+import { Tabs } from "../tabs";
+import { Alerts } from "./alerts";
+import { Inventory } from "./inventory";
+import { Keys } from "./keys";
+import { Live } from "./live";
+import { useGateway, type Link } from "./use-gateway";
+
+type Id = "live" | "inventory" | "keys" | "alerts";
+
+const LINK: Record<Link, [label: string, dot: string]> = {
+  looking: ["Looking for a local proxy", "border border-muted"],
+  live: ["Live on ws://127.0.0.1:8789/ws", "bg-clean"],
+  offline: ["Offline", "border border-muted"],
+};
+
+export function Dashboard() {
+  // Held here so switching tabs never drops the socket or a pending approval.
+  const { link, state } = useGateway();
+  const [tab, setTab] = useState<Id>("live");
+  const [label, dot] = LINK[link];
+  const servers = [...new Set(state.sessions.map((s) => s.server))];
+  return (
+    <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-10 sm:px-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <h1 className="font-serif text-4xl sm:text-5xl">Dashboard</h1>
+        <p role="status" className="flex items-center gap-2 font-mono text-xs">
+          <span aria-hidden="true" className={`size-2 rounded-full ${dot}`} />
+          {label}
+        </p>
+      </div>
+      <p className="mt-2 mb-5 max-w-prose text-muted">
+        What your local gateway is doing right now, and the calls waiting on you.
+      </p>
+      <Tabs<Id>
+        group="dashboard"
+        active={tab}
+        onChange={setTab}
+        tabs={[
+          { id: "live", label: "Live Gateway", count: state.holds.length || undefined },
+          { id: "inventory", label: "Shadow MCP" },
+          { id: "keys", label: "Keys" },
+          { id: "alerts", label: "Alerts" },
+        ]}
+      />
+      <div
+        id="dashboard-panel"
+        role="tabpanel"
+        aria-labelledby={`dashboard-tab-${tab}`}
+        className="pt-6"
+      >
+        {tab === "live" && <Live link={link} state={state} />}
+        <div hidden={tab !== "inventory"}>
+          <Inventory seen={servers} />
+        </div>
+        <div hidden={tab !== "keys"}>
+          <Keys />
+        </div>
+        <div hidden={tab !== "alerts"}>
+          <Alerts />
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -23,8 +23,9 @@ export function OwaspMatrix({
   onSelect,
 }: {
   matrix: Matrix;
-  selected: string | null;
-  onSelect: (id: string | null) => void;
+  selected?: string | null;
+  /** Without it the tiles are a read-only scorecard. */
+  onSelect?: (id: string | null) => void;
 }) {
   const counts = [
     ["Passing", matrix.passing, "text-clean"],
@@ -50,15 +51,18 @@ export function OwaspMatrix({
         {matrix.tiles.map((tile) => {
           const style = TILE[tile.status];
           const active = selected === tile.id;
+          const Box = onSelect ? "button" : "div";
           return (
             <li key={tile.id} className="min-w-0">
-              <button
-                type="button"
-                aria-pressed={active}
-                onClick={() => onSelect(active ? null : tile.id)}
+              <Box
+                {...(onSelect && {
+                  type: "button" as const,
+                  "aria-pressed": active,
+                  onClick: () => onSelect(active ? null : tile.id),
+                })}
                 title={`${tile.id} ${tile.name}`}
                 className={`flex h-full w-full min-w-0 flex-col rounded-sm border p-2 text-left ${style.box} ${
-                  active ? "outline-2 outline-ink" : "hover:border-ink"
+                  active ? "outline-2 outline-ink" : onSelect ? "hover:border-ink" : ""
                 }`}
               >
                 <span className="flex items-center justify-between gap-1">
@@ -70,7 +74,7 @@ export function OwaspMatrix({
                   {tile.note ??
                     (tile.findings ? `${style.word}: ${tile.findings}` : style.word)}
                 </span>
-              </button>
+              </Box>
             </li>
           );
         })}

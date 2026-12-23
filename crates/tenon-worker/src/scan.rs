@@ -1,7 +1,7 @@
 //! `POST /v1/scan/stream` and `GET /v1/scans/{owner}/{repo}`.
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -16,58 +16,27 @@ use tenon_protocol::now_ms;
 use tenon_scanner::{ScanError, ScanReport, SourceFile, scan_files, secrets};
 use tokio::sync::mpsc;
 
-use crate::api::{ApiError, AppState, json_response};
+use crate::api::{ApiError, AppState, json_response, raw_json};
 use crate::fixtures;
 use crate::github::{MAX_FILES, Progress};
 use crate::repo::{RepoRef, parse_github_repo};
 
-const CACHE_ENTRIES: usize = 100;
-
 /// The unified result: provenance, coverage, then the scanner's report.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Payload {
-    owner: String,
-    repo: String,
+    pub owner: String,
+    pub repo: String,
     #[serde(rename = "ref")]
     git_ref: Option<String>,
-    source: &'static str,
-    scanned_at_ms: u64,
+    pub source: &'static str,
+    pub scanned_at_ms: u64,
     duration_ms: u64,
-    total_repo_files: usize,
+    pub total_repo_files: usize,
     eligible_files: usize,
-    partial: bool,
+    pub partial: bool,
     tree_truncated: bool,
     #[serde(flatten)]
-    report: ScanReport,
-}
-
-/// Recent scans of default branches, oldest first.
-#[derive(Default)]
-pub(crate) struct Cache(Mutex<Vec<(String, Arc<Payload>)>>);
-
-impl Cache {
-    fn key(owner: &str, repo: &str) -> String {
-        format!("{owner}/{repo}").to_ascii_lowercase()
-    }
-
-    fn get(&self, owner: &str, repo: &str) -> Option<Arc<Payload>> {
-        let key = Self::key(owner, repo);
-        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        entries
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, payload)| Arc::clone(payload))
-    }
-
-    fn put(&self, payload: Arc<Payload>) {
-        let key = Self::key(&payload.owner, &payload.repo);
-        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|(k, _)| *k != key);
-        if entries.len() >= CACHE_ENTRIES {
-            entries.remove(0);
-        }
-        entries.push((key, payload));
-    }
+    pub report: ScanReport,
 }
 
 async fn run_scanner(files: Vec<SourceFile>) -> Result<ScanReport, ApiError> {
@@ -199,7 +168,11 @@ pub(crate) async fn stream(State(state): State<Arc<AppState>>, body: Bytes) -> R
                     );
                     // Only the default branch answers `GET /v1/scans`.
                     if target.git_ref.is_none() {
-                        state.cache.put(Arc::clone(&payload));
+                        let public = state.github.is_public(&target).await;
+                        // A full disk must not fail a scan that succeeded.
+                        if let Err(error) = state.cache.put(&payload, public) {
+                            eprintln!("tenon-worker: scan {name} not cached: {error}");
+                        }
                     }
                     match serde_json::to_value(&*payload) {
                         Ok(value) => event("result", &value),
@@ -231,7 +204,7 @@ pub(crate) async fn stream(State(state): State<Arc<AppState>>, body: Bytes) -> R
         .into_response()
 }
 
-async fn fixture(name: &str) -> Result<Option<Payload>, ApiError> {
+pub(crate) async fn fixture(name: &str) -> Result<Option<Payload>, ApiError> {
     let Some(files) = fixtures::files(name) else {
         return Ok(None);
     };
@@ -272,8 +245,12 @@ pub(crate) async fn lookup(
             Ok(None) => {}
             Err(error) => return error.into_response(),
         }
-    } else if let Some(payload) = state.cache.get(&owner, &repo) {
-        return json_response(StatusCode::OK, &*payload);
+    } else {
+        match state.cache.get(&owner, &repo) {
+            Ok(Some(payload)) => return raw_json(payload),
+            Ok(None) => {}
+            Err(error) => return ApiError::internal(error).into_response(),
+        }
     }
     if lookup.optional {
         return json_response(StatusCode::OK, &Value::Null);

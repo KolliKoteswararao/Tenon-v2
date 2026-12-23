@@ -24,6 +24,7 @@ async fn worker_with(mock: Repo, tokens: &[&str]) -> Worker {
     let state = AppState::new(Settings {
         github: GitHub::with_bases(&github_base, &github_base, None).unwrap(),
         data_dir: data.path().to_path_buf(),
+        cache_path: data.path().join("worker-cache.db"),
         ingest_tokens: tokens.iter().map(|t| t.to_string()).collect(),
         origins: DEFAULT_ORIGINS.map(String::from).to_vec(),
         allowed_hosts: vec!["Tenon-Worker.fly.dev".to_string()],
@@ -503,4 +504,119 @@ async fn an_optional_lookup_answers_null_instead_of_404() {
     let (status, body) = worker.get("/v1/scans/octo/unseen?optional=true").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, Value::Null);
+}
+
+async fn start(github_base: &str, token: Option<&str>, cache: &std::path::Path) -> Worker {
+    let data = tempfile::tempdir().unwrap();
+    let state = AppState::new(Settings {
+        github: GitHub::with_bases(github_base, github_base, token.map(str::to_string)).unwrap(),
+        data_dir: data.path().to_path_buf(),
+        cache_path: cache.to_path_buf(),
+        ingest_tokens: Vec::new(),
+        origins: DEFAULT_ORIGINS.map(String::from).to_vec(),
+        allowed_hosts: Vec::new(),
+    })
+    .unwrap();
+    Worker {
+        base: serve(app(state)).await,
+        client: Client::new(),
+        data,
+    }
+}
+
+fn listed(body: &Value) -> Vec<String> {
+    body["scans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            format!(
+                "{}/{}",
+                s["owner"].as_str().unwrap(),
+                s["repo"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_scan_survives_a_restart_and_is_listed() {
+    let (github_base, _) = github(repo(&[(".mcp.json", AGENT_CONFIG)])).await;
+    let store = tempfile::tempdir().unwrap();
+    let cache = store.path().join("nested/cache.db");
+    let first = start(&github_base, None, &cache).await;
+    first.scan("octo/hello").await;
+    drop(first);
+
+    let second = start(&github_base, None, &cache).await;
+    let (status, payload) = second.get("/v1/scans/Octo/Hello").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["repo"], "hello");
+
+    let (status, body) = second.get("/v1/scans").await;
+    assert_eq!(status, StatusCode::OK);
+    let names = listed(&body);
+    assert_eq!(names[0], "octo/hello", "{names:?}");
+    for fixture in [
+        "poisoned-mcp",
+        "hardened-mcp",
+        "agent-config",
+        "python-agent",
+    ] {
+        assert!(
+            names.contains(&format!("tenon-fixtures/{fixture}")),
+            "{names:?}"
+        );
+    }
+    let row = &body["scans"][0];
+    for field in [
+        "grade",
+        "score",
+        "trifecta",
+        "partial",
+        "findings",
+        "scanned_at_ms",
+    ] {
+        assert!(!row[field].is_null(), "{field}: {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_repository_not_confirmed_public_is_never_listed() {
+    // The stand-in has no repository metadata, so visibility cannot be confirmed.
+    let (github_base, _) = github(repo(&[(".mcp.json", AGENT_CONFIG)])).await;
+    let store = tempfile::tempdir().unwrap();
+    let worker = start(&github_base, Some("token"), &store.path().join("c.db")).await;
+    worker.scan("octo/secret").await;
+    let (_, body) = worker.get("/v1/scans").await;
+    assert!(
+        !listed(&body).contains(&"octo/secret".to_string()),
+        "{body}"
+    );
+    // The local dossier and badge still work.
+    let (status, _) = worker.get("/v1/scans/octo/secret").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_demo_attestation_is_a_fresh_verified_handshake() {
+    let worker = worker().await;
+    let (status, first) = worker.get("/v1/attest/demo").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let phases: Vec<&str> = first["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(phases, ["SYN", "SYN-ACK", "ACK"]);
+    let tools = first["lock"]["tools"].as_object().unwrap();
+    let hashes: std::collections::BTreeMap<&String, &str> = tools
+        .iter()
+        .map(|(name, tool)| (name, tool["hash"].as_str().unwrap()))
+        .collect();
+    let digest = sha256_hex(serde_json::to_string(&hashes).unwrap().as_bytes());
+    assert_eq!(first["lock_hash"], digest.as_str());
+    let (_, second) = worker.get("/v1/attest/demo").await;
+    assert_ne!(first["session_id"], second["session_id"]);
 }

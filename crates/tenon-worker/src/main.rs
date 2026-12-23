@@ -42,6 +42,8 @@ async fn run() -> Result<(), String> {
         github: GitHub::new(token).map_err(|e| e.to_string())?,
         data_dir: variable("TENON_WORKER_DATA_DIR")
             .map_or_else(|| PathBuf::from(".tenon/worker"), PathBuf::from),
+        cache_path: variable("TENON_WORKER_DB")
+            .map_or_else(|| PathBuf::from(".tenon/worker-cache.db"), PathBuf::from),
         ingest_tokens,
         origins: list("TENON_WORKER_ORIGINS")
             .unwrap_or_else(|| DEFAULT_ORIGINS.map(String::from).to_vec()),

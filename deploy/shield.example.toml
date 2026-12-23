@@ -1,0 +1,21 @@
+# Copy to deploy/shield.toml. The steps are at the top of docker-compose.example.yml.
+listen = "0.0.0.0:8790"
+# The service name of your MCP server on the private compose network.
+upstream = "http://mcp:3000/mcp"
+mode = "enforce"
+drift = "quarantine"
+# Keys and receipts live in the volume, never beside the config.
+key_file = "/var/lib/tenon/shield.key"
+receipts = "/var/lib/tenon/shield-receipts.db"
+
+[sql]
+dialect = "postgres"
+read_only = true
+
+[session]
+idle_timeout_secs = 1800
+max_lifetime_secs = 7200
+
+# Without a client entry the shield refuses everyone.
+# [clients.tenon-proxy]
+# public_key = "<printed by: tenon keygen>"

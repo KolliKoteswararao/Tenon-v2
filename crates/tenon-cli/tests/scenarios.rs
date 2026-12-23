@@ -81,6 +81,16 @@ async fn a_write_cannot_race_past_an_untrusted_read() {
     let approved = post(url.clone(), "http://127.0.0.1:3000").await.unwrap();
     assert_eq!(approved.status(), 204);
     assert_eq!(next(&mut h.server_rx).await["params"]["name"], "write_file");
+    // Every watcher is told the question is closed.
+    let resolved = loop {
+        let text = events.recv().await.unwrap();
+        let event: Value = serde_json::from_str(&text).unwrap();
+        if event["type"] == "hold_resolved" {
+            break event;
+        }
+    };
+    assert_eq!(resolved["request_id"], hold["request_id"]);
+    assert_eq!(resolved["outcome"], "approved");
     // Once means once.
     assert_eq!(
         post(url, "http://127.0.0.1:3000").await.unwrap().status(),

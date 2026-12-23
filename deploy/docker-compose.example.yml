@@ -1,0 +1,39 @@
+# The MCP server publishes no port: the shield on 8790 is the only way in.
+#
+#   cp deploy/shield.example.toml deploy/shield.toml
+#   tenon keygen --out .tenon/client.key     # put its public key in shield.toml
+#   MCP_IMAGE=your/mcp-server docker compose -f deploy/docker-compose.example.yml up --build -d
+#   docker compose -f deploy/docker-compose.example.yml logs tenon-shield
+#     # prints the shield's public key for the client's tenon.toml
+services:
+  tenon-shield:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.shield
+    ports:
+      # Put TLS in front of this before exposing it beyond this machine.
+      - "127.0.0.1:8790:8790"
+    volumes:
+      - ./shield.toml:/etc/tenon/shield.toml:ro
+      - tenon-state:/var/lib/tenon
+    networks: [front, private]
+    depends_on: [mcp]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  mcp:
+    # Your MCP server, speaking Streamable HTTP on :3000/mcp.
+    image: ${MCP_IMAGE:?set MCP_IMAGE to your MCP server image}
+    networks: [private]
+    restart: unless-stopped
+
+networks:
+  front: {}
+  # No route in from the host and none out.
+  private:
+    internal: true
+
+volumes:
+  tenon-state: {}

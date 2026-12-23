@@ -3,6 +3,9 @@
 
 mod analyze;
 mod api;
+mod attest;
+mod cache;
+mod directory;
 mod fixtures;
 pub mod github;
 mod ingest;

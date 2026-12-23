@@ -206,14 +206,38 @@ impl Bridge {
                     },
                 );
                 let _ = self.events.send(text);
+                // Dropped on every way out, including a relaying proxy hanging up.
+                let mut open = OpenHold {
+                    bridge: self,
+                    id: request_id,
+                    outcome: "abandoned",
+                };
                 let result = tokio::time::timeout(timeout, waiting).await;
-                self.holds().remove(request_id);
-                match result {
-                    Ok(Ok(action)) => outcome(action),
-                    _ => HoldOutcome::TimedOut,
-                }
+                let (answer, word) = match result {
+                    Ok(Ok(Action::ApproveOnce)) => (HoldOutcome::Approved, "approved"),
+                    Ok(Ok(Action::KillSession)) => (HoldOutcome::Killed, "killed"),
+                    _ => (HoldOutcome::TimedOut, "timed_out"),
+                };
+                open.outcome = word;
+                answer
             }
         }
+    }
+}
+
+/// A question on screen. Dropping it takes it down for every watcher.
+struct OpenHold<'a> {
+    bridge: &'a Bridge,
+    id: &'a str,
+    outcome: &'static str,
+}
+
+impl Drop for OpenHold<'_> {
+    fn drop(&mut self) {
+        self.bridge.holds().remove(self.id);
+        let event =
+            json!({"type": "hold_resolved", "request_id": self.id, "outcome": self.outcome});
+        let _ = self.bridge.events.send(event.to_string());
     }
 }
 

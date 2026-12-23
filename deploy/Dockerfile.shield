@@ -1,0 +1,22 @@
+# The `tenon` binary, which runs the shield (`tenon shield`) and every other
+# subcommand. Build from the repository root:
+#   docker build -f deploy/Dockerfile.shield -t tenon-shield .
+FROM rust:1.89-slim-bookworm AS build
+# SQLite is compiled in and the TLS provider needs a C toolchain and cmake.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p tenon-cli
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --create-home --home-dir /var/lib/tenon tenon
+COPY --from=build /src/target/release/tenon /usr/local/bin/tenon
+USER tenon
+WORKDIR /var/lib/tenon
+EXPOSE 8790
+ENTRYPOINT ["tenon"]
+CMD ["shield", "--config", "/etc/tenon/shield.toml"]

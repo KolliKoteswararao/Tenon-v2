@@ -292,6 +292,24 @@ impl GitHub {
             .map(|text| SourceFile::new(entry.path.clone(), text)))
     }
 
+    /// Whether the public directory may name this repository. Without a token
+    /// GitHub only ever served public ones. With one, the repository says so
+    /// itself, and any doubt means no.
+    pub async fn is_public(&self, target: &RepoRef) -> bool {
+        if self.token.is_none() {
+            return true;
+        }
+        let url = Self::url(&self.api, ["repos", &target.owner, &target.repo]);
+        let Ok(response) = self
+            .get(url, "application/vnd.github+json", "visibility")
+            .await
+        else {
+            return false;
+        };
+        let body = response.text().await.unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["private"] == false)
+    }
+
     pub async fn fetch(
         &self,
         target: &RepoRef,

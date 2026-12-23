@@ -127,6 +127,32 @@ async fn a_second_proxy_relays_its_holds_through_the_first() {
     assert_eq!(waiting.await.unwrap(), HoldOutcome::Approved);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_whose_asker_gave_up_is_withdrawn() {
+    let first = Bridge::start("127.0.0.1:0".parse().unwrap(), Vec::new())
+        .await
+        .unwrap();
+    let second = Bridge::start(first.address().unwrap(), Vec::new())
+        .await
+        .unwrap();
+    let mut events = first.subscribe();
+    let event = json!({"type": "hold", "request_id": "gone"});
+    let outcome = second.hold("gone", event, Duration::from_millis(300)).await;
+    assert_eq!(outcome, HoldOutcome::TimedOut);
+    let resolved = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+            if event["type"] == "hold_resolved" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("the hold was never withdrawn");
+    assert_eq!(resolved["outcome"], "abandoned");
+    assert!(first.pending().is_empty());
+}
+
 #[test]
 fn wrapping_is_repeatable_and_keeps_the_pin() {
     let dir = tempfile::tempdir().unwrap();

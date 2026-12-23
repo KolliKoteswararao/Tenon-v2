@@ -1,0 +1,53 @@
+name: Tenon scan
+description: Static OWASP scan of MCP and agent code, with results in the Security tab.
+
+inputs:
+  path:
+    description: Folder to scan.
+    default: "."
+  upload-sarif:
+    description: Upload findings to GitHub code scanning. Needs `security-events: write`.
+    default: "true"
+  fail-on-findings:
+    description: Fail the job on a critical or high finding.
+    default: "true"
+
+outputs:
+  sarif-file:
+    description: The SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build tenon
+      shell: bash
+      # The source that came with this action, so the version is the pinned ref.
+      run: cargo install --locked --path "$GITHUB_ACTION_PATH/../../crates/tenon-cli"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+      run: |
+        report="$RUNNER_TEMP/tenon.sarif"
+        status=0
+        tenon scan "$SCAN_PATH" --sarif > "$report" || status=$?
+        # 1 means findings; anything else means the scan itself did not run.
+        if [ "$status" -gt 1 ]; then exit "$status"; fi
+        echo "sarif=$report" >> "$GITHUB_OUTPUT"
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+
+    - name: Upload findings
+      if: inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif }}
+
+    - name: Apply the gate
+      if: inputs.fail-on-findings == 'true' && steps.scan.outputs.status == '1'
+      shell: bash
+      run: |
+        echo "::error::Tenon found a critical or high severity issue."
+        exit 1
