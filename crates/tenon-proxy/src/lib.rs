@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod keys;
 pub mod launch;
+pub mod mcp;
 pub mod paths;
 pub mod policy;
 pub mod rpc;

@@ -391,6 +391,45 @@ fn other_hostile_shapes_are_scanned_in_linear_time() {
 }
 
 #[test]
+fn hostile_sql_yaml_and_computed_calls_are_scanned_in_linear_time() {
+    let cp = "import * as cp from \"child_process\";\n";
+    finishes_quickly("src/a.ts", &ts(&"a=a;".repeat(200_000)));
+    finishes_quickly("src/b.ts", &ts(&".execute(".repeat(100_000)));
+    finishes_quickly(
+        "src/c.ts",
+        &ts(&format!(
+            "async function f(x) {{ const a = x; {} }}",
+            "db.query(`SELECT * FROM t WHERE i = ${a}`);".repeat(20_000)
+        )),
+    );
+    finishes_quickly(
+        "src/d.ts",
+        &ts(&format!(
+            "const q = `SELECT * FROM t {}`;\ndb.query(q);",
+            "${a ? b : c}".repeat(60_000)
+        )),
+    );
+    finishes_quickly(
+        "src/e.ts",
+        &ts(&format!("{cp}{}", "cp[x](y);".repeat(100_000))),
+    );
+    finishes_quickly(
+        "s.py",
+        &py(&format!(
+            "import yaml\ndef f(t):\n{}",
+            "    yaml.load(t, Loader=Loader)\n".repeat(25_000)
+        )),
+    );
+    finishes_quickly(
+        "t.py",
+        &py(&format!(
+            "def q(\n{}",
+            "db.execute(f\"SELECT * FROM t WHERE i = {a}\")\n".repeat(18_000)
+        )),
+    );
+}
+
+#[test]
 fn the_audits_own_bypass_is_closed() {
     fires(
         EXEC_01,

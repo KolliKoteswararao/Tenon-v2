@@ -2,12 +2,14 @@
 name = "tenon-proxy"
 description = "Client-side MCP gateway: pinning, taint barrier, path sandbox, approvals"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 icu_normalizer.workspace = true
 reqwest.workspace = true

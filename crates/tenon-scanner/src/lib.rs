@@ -16,6 +16,7 @@ pub mod scan;
 mod scope;
 pub mod secrets;
 pub mod source;
+mod sql;
 pub mod tools;
 
 pub use finding::{Finding, HumanSummary, Severity};

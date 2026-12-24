@@ -142,6 +142,14 @@ it. The check protects against web pages, not against local programs.
 - **No process sandbox.** A stdio server runs with your user's rights. Path
   checks judge the arguments, not what the server then does, and a link swapped
   between check and use is not caught.
+- **One protocol era per pin.** `tenon lock` pins what the server says when
+  asked the way it asks: `server/discover` first, `initialize` if the server
+  does not know it. A server that speaks both and describes its tools
+  differently in each reads as changed to a client of the other one.
+- **Parts of the stateless protocol pass unchecked.** The `inputResponses` a
+  client sends back for an `input_required` result are not checked the way tool
+  arguments are. Over `--listen`, progress and log notifications for a
+  stateless request are not delivered to it.
 
 **Approvals**
 
@@ -191,10 +199,14 @@ it. The check protects against web pages, not against local programs.
 - **Local checks are taken at their word.** A containment check, a path
   validator or a credential check near a call silences the finding, whether or
   not it is correct.
-- **Variable indirection is out of scope.** The static scanner is lexical and
-  does not trace a caller's input into another variable: after
-  `const p = args.p`, a read of `p` is not reported as a read of the caller's
-  path.
+- **Variable indirection is mostly out of scope.** The static scanner is
+  lexical and does not trace a caller's input into another variable for file
+  paths: after `const p = args.p`, a read of `p` is not reported as a read of
+  the caller's path.
+- **The SQL rule is narrow.** JavaScript, TypeScript and Python, in files that
+  use MCP. It follows local variables, but a query assembled in another
+  function or file, or from fragments pushed into a list, is missed. A helper
+  that only ever receives constants is still flagged.
 - **A good grade is not an audit.** It says the rules found nothing.
 
 **Web platform**

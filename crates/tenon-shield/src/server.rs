@@ -27,6 +27,7 @@ use tenon_protocol::store::{InMemoryStore, Scope, SessionStore, StoreError};
 use tenon_protocol::taint::{OrderingBarrier, TaintState};
 use tenon_proxy::Mode;
 use tenon_proxy::classify::{ToolProfile, profile};
+use tenon_proxy::mcp::{self, ParamHeaders};
 use tenon_proxy::rpc;
 use tenon_proxy::sse::{self, SseParser};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
@@ -80,6 +81,7 @@ fn config_error(error: impl std::fmt::Display) -> ShieldError {
 struct Catalog {
     lock: McpLock,
     descriptions: HashMap<String, String>,
+    params: ParamHeaders,
 }
 
 struct Live {
@@ -166,6 +168,12 @@ fn keep_blocks(original: &Value, clean: &mut Value) {
 /// puts them. The same key names anywhere else are ordinary text.
 fn scrub(message: &Value) -> Value {
     let mut clean = scrub_strings(message);
+    // Opaque to everyone but the server, which gets it back byte for byte.
+    if message["result"]["resultType"] == "input_required"
+        && message["result"]["requestState"].is_string()
+    {
+        clean["result"]["requestState"] = message["result"]["requestState"].clone();
+    }
     if let Some(slot) = clean.pointer_mut("/result/content") {
         keep_blocks(&message["result"]["content"], slot);
     }
@@ -451,7 +459,13 @@ impl Shield {
                 Some((name.to_string(), strip_hidden(description).0))
             })
             .collect();
-        Ok(Catalog { lock, descriptions })
+        let mut params = ParamHeaders::default();
+        params.learn(&tools);
+        Ok(Catalog {
+            lock,
+            descriptions,
+            params,
+        })
     }
 
     async fn syn(&self, headers: &HeaderMap) -> Response {
@@ -648,8 +662,11 @@ impl Shield {
         };
         let exclusive = profile.scope != Scope::Read || profile.untrusted;
         // A notification or an answer to the server never waits its turn: the
-        // request holding the turn may be waiting for it.
-        let turn = if rpc::id(&message).is_some() && rpc::method(&message).is_some() {
+        // request holding the turn may be waiting for it. Nor does a
+        // subscription, which stays open for as long as the client listens.
+        let turn = if rpc::id(&message).is_some()
+            && rpc::method(&message).is_some_and(|m| m != mcp::LISTEN)
+        {
             if exclusive {
                 Turn::Write(live.order.write().await)
             } else {
@@ -887,15 +904,22 @@ impl Shield {
             };
             self.upstream.request(method)
         };
-        if let Some(version) = headers.get(MCP_VERSION).and_then(|v| v.to_str().ok()) {
-            upstream = upstream.header(MCP_VERSION, version);
-        }
-        if let Some(wanted) = headers.get(MCP_SESSION).and_then(|v| v.to_str().ok()) {
-            let bound = locked(&request.live.upstream_session).clone();
-            if bound.as_deref() != Some(wanted) {
-                return (StatusCode::NOT_FOUND, "unknown upstream session").into_response();
+        // Built from the message that was checked, not copied from the caller.
+        let stateless = mcp::headers(&request.message, &request.live.catalog.params);
+        if stateless.is_empty() {
+            if let Some(version) = headers.get(MCP_VERSION).and_then(|v| v.to_str().ok()) {
+                upstream = upstream.header(MCP_VERSION, version);
             }
-            upstream = upstream.header(MCP_SESSION, wanted);
+            if let Some(wanted) = headers.get(MCP_SESSION).and_then(|v| v.to_str().ok()) {
+                let bound = locked(&request.live.upstream_session).clone();
+                if bound.as_deref() != Some(wanted) {
+                    return (StatusCode::NOT_FOUND, "unknown upstream session").into_response();
+                }
+                upstream = upstream.header(MCP_SESSION, wanted);
+            }
+        }
+        for (name, value) in stateless {
+            upstream = upstream.header(name, value);
         }
         let Ok(response) = upstream.send().await else {
             return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
@@ -1036,6 +1060,16 @@ async fn handle(
                 return StatusCode::ACCEPTED.into_response();
             }
             let id = rpc::id(&request.message).cloned().unwrap_or(Value::Null);
+            let get = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            if let Some(reason) = mcp::mismatch(get, &request.message) {
+                let error = rpc::error(&id, mcp::HEADER_MISMATCH, reason);
+                return json_response(StatusCode::BAD_REQUEST, error.to_string());
+            }
             let mut refusal = shield.refusal(&request).await;
             if refusal.is_none() {
                 refusal = shield.taint_refusal(&request).await;

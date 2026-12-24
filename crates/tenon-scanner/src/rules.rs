@@ -235,6 +235,20 @@ rules![
         ]
     ),
     (
+        "TENON-EXEC-05",
+        High,
+        ["MCP05", "ASI02"],
+        "SQL statement built from input",
+        "An argument is written into the text of a query instead of being bound as a parameter.",
+        "A crafted value rewrites the query: it can read other rows, change them or drop tables.",
+        "Bind the value as a parameter. Tenon cannot see a query the server builds inside itself.",
+        [
+            "Attacker influences an argument",
+            "It is spliced into the query text",
+            "The database runs their SQL"
+        ]
+    ),
+    (
         "TENON-SCHEMA-01",
         Medium,
         ["MCP03", "ASI02"],

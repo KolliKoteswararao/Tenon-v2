@@ -41,6 +41,11 @@ re!(
     ASSIGNMENT,
     r"(?m)\b([A-Za-z_$][\w$]*)[ \t]*(?::=|=)([^=>\n;][^\n;]*)"
 );
+// An input the schema limits to numbers, flags or a fixed set.
+re!(
+    FIXED_BY_SCHEMA,
+    r"\b([A-Za-z_$][\w$]*)\s*:\s*z\s*\.\s*(?:coerce\s*\.\s*)?(?:number|boolean|bigint|enum|nativeEnum|literal)\b"
+);
 re!(
     HANDLER_CALL,
     r"\.(?:tool|registerTool|addTool|setRequestHandler|resource|registerResource|prompt|registerPrompt)\s*\("
@@ -54,6 +59,8 @@ re!(
 
 struct Block {
     start: usize,
+    /// The `{` of a braced function, or where a Python one begins.
+    open: usize,
     end: usize,
     parent: Option<usize>,
     function: bool,
@@ -117,6 +124,7 @@ fn brace_scopes(s: &Source) -> Scopes {
                 .map_or(near.start, |at| near.start + at + 1);
             scopes.blocks.push(Block {
                 start,
+                open: i,
                 end,
                 parent: current,
                 function,
@@ -159,6 +167,7 @@ fn python_scopes(s: &Source) -> Scopes {
                 if PY_DEF.is_match(text) {
                     scopes.blocks.push(Block {
                         start: decorators.unwrap_or(offset),
+                        open: offset,
                         end: s.code.len(),
                         parent: open.last().map(|o| o.1),
                         function: true,
@@ -216,6 +225,8 @@ pub struct Facts<'a, 's> {
     /// Name to each `(offset, value)` assigned to it.
     assigned: HashMap<&'a str, Vec<(usize, Range<usize>)>>,
     handlers: Vec<Range<usize>>,
+    /// Names a schema limits to values that cannot carry text.
+    fixed: HashSet<&'a str>,
     lines: Vec<usize>,
 }
 
@@ -285,6 +296,12 @@ impl<'a, 's> Facts<'a, 's> {
             }));
         }
 
+        let fixed = FIXED_BY_SCHEMA
+            .captures_iter(&s.code)
+            .filter_map(|c| c.get(1))
+            .map(|m| m.as_str())
+            .collect();
+
         let mut lines = vec![0];
         lines.extend(s.code.match_indices('\n').map(|(i, _)| i + 1));
         Self {
@@ -296,6 +313,7 @@ impl<'a, 's> Facts<'a, 's> {
             auth,
             assigned,
             handlers,
+            fixed,
             lines,
         }
     }
@@ -393,6 +411,98 @@ impl<'a, 's> Facts<'a, 's> {
             block = found.parent;
         }
         false
+    }
+
+    /// The text of the parameter list ending just before `end`, in a braced
+    /// language: `(a, { b }): T =>` or `a =>`.
+    fn parameters_before(&self, end: usize) -> &str {
+        let near = self.s.around(end, 400, 0);
+        let header = self.s.code[near.start..end].trim_end();
+        let header = header.strip_suffix("=>").unwrap_or(header).trim_end();
+        if let Some(close) = header.rfind(')') {
+            let tail = header[close + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with(':') {
+                let mut depth = 0usize;
+                for (i, byte) in header[..=close].bytes().enumerate().rev() {
+                    match byte {
+                        b')' => depth += 1,
+                        b'(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return &header[i..=close];
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return "";
+            }
+        }
+        header
+            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or("")
+    }
+
+    /// Whether `params` declares `name`, and if so whether it can carry text:
+    /// a number, a flag or one of a fixed set cannot.
+    fn declared(&self, params: &str, name: &str) -> Option<bool> {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        params.split(|c| !word(c)).any(|p| p == name).then(|| {
+            let typed = params.match_indices(name).any(|(at, _)| {
+                let rest = params[at + name.len()..].trim_start();
+                let rest = rest.strip_prefix('?').unwrap_or(rest).trim_start();
+                rest.strip_prefix(':').is_some_and(|kind| {
+                    let kind = kind.trim_start();
+                    let kind = &kind[..kind.find(|c| !word(c)).unwrap_or(kind.len())];
+                    [
+                        "number", "boolean", "bigint", "int", "float", "bool", "Literal",
+                    ]
+                    .contains(&kind)
+                })
+            });
+            !typed && !self.fixed.contains(name)
+        })
+    }
+
+    /// Whether `name`, used at `offset`, is a parameter of a function around
+    /// it. `Some(false)` is a parameter that cannot carry text.
+    pub fn argument(&self, offset: usize, name: &str) -> Option<bool> {
+        let mut block = self.innermost(offset);
+        for _ in 0..MAX_DEPTH {
+            let Some(found) = block.map(|b| &self.scopes.blocks[b]) else {
+                break;
+            };
+            if found.function {
+                let params = if self.s.lang == Lang::Python {
+                    let head = self.s.around(found.open, 0, 600);
+                    self.s.code[head.clone()]
+                        .find("def ")
+                        .and_then(|at| self.s.args(head.start + at))
+                        .map_or("", |args| {
+                            let end = self.s.around(args.start, 0, 600).end;
+                            &self.s.code[args.start..args.end.min(end)]
+                        })
+                } else {
+                    self.parameters_before(found.open)
+                };
+                if let Some(text) = self.declared(params, name) {
+                    return Some(text);
+                }
+            }
+            block = found.parent;
+        }
+        if self.s.lang == Lang::Python {
+            return None;
+        }
+        // An arrow function without braces, earlier in the same statement.
+        let near = self.s.around(offset, 400, 0);
+        let statement = &self.s.code[near.start..offset];
+        let from = statement.rfind(';').map_or(0, |i| i + 1);
+        statement[from..].match_indices("=>").find_map(|(at, _)| {
+            let params = self.parameters_before(near.start + from + at + 2);
+            self.declared(params, name)
+        })
     }
 
     /// Where the value of `name`, used at `offset`, was chosen. `None` means it

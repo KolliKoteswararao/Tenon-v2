@@ -13,12 +13,17 @@ use crate::bridge::Bridge;
 use crate::config::{Policy, ServerSpec, dashboard_origins, load_servers, spec_from_command};
 use crate::engine::{Engine, Options};
 use crate::keys;
+use crate::mcp;
 use crate::paths::Sandbox;
 use crate::policy::Mode;
 use crate::rpc;
 use crate::transport::{self, Link, ShieldIdentity};
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `server/discover` may go unanswered before `initialize` is tried
+/// as well: some older servers ignore what arrives before it.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSED: &str = "the server closed the connection";
 
 #[derive(Debug, Clone)]
 pub struct LaunchArgs {
@@ -226,28 +231,38 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
     Ok(Engine::start(options, link))
 }
 
-/// Sends a request on a bare link and waits for its answer.
+async fn post(link: &mut Link, message: Value) -> Result<(), String> {
+    link.to_server
+        .send(message)
+        .await
+        .map_err(|_| "the server exited".to_string())
+}
+
+fn internal_id(label: impl std::fmt::Display) -> Value {
+    json!(format!("{}{label}", rpc::INTERNAL_ID))
+}
+
+/// The next answer to any of `ids`.
+async fn answer_to(link: &mut Link, ids: &[&Value]) -> Result<Value, String> {
+    while let Some(message) = link.from_server.recv().await {
+        if message.get("method").is_none() && ids.iter().any(|id| message.get("id") == Some(*id)) {
+            return Ok(message);
+        }
+    }
+    Err(CLOSED.to_string())
+}
+
+/// Sends a request on a bare link and waits for its result.
 async fn call(
     link: &mut Link,
     number: usize,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let id = json!(format!("{}{number}", rpc::INTERNAL_ID));
+    let id = internal_id(number);
     let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    link.to_server
-        .send(request)
-        .await
-        .map_err(|_| "the server exited".to_string())?;
-    let answer = async {
-        while let Some(message) = link.from_server.recv().await {
-            if message.get("id") == Some(&id) && message.get("method").is_none() {
-                return Ok(message);
-            }
-        }
-        Err("the server closed the connection".to_string())
-    };
-    let answer = tokio::time::timeout(CAPTURE_TIMEOUT, answer)
+    post(link, request).await?;
+    let answer = tokio::time::timeout(CAPTURE_TIMEOUT, answer_to(link, &[&id]))
         .await
         .map_err(|_| format!("{method} timed out"))??;
     match answer.get("error") {
@@ -256,38 +271,114 @@ async fn call(
     }
 }
 
-/// Every page of a list method.
-async fn pages(link: &mut Link, method: &str, field: &str) -> Result<Vec<Value>, String> {
+/// Every page of a list method. `meta` is empty for an older server.
+async fn pages(
+    link: &mut Link,
+    method: &str,
+    field: &str,
+    meta: Option<&Value>,
+) -> Result<Vec<Value>, String> {
     let mut items = Vec::new();
-    let mut params = json!({});
+    let mut cursor: Option<Value> = None;
     for page in 1..=100 {
+        let mut params = cursor.take().map_or(json!({}), |c| json!({"cursor": c}));
+        if let Some(meta) = meta {
+            params["_meta"] = meta.clone();
+        }
         let result = call(link, page, method, params).await?;
         items.extend(result[field].as_array().cloned().unwrap_or_default());
         match result.get("nextCursor") {
-            Some(next) if !next.is_null() => params = json!({"cursor": next}),
+            Some(next) if !next.is_null() => cursor = Some(next.clone()),
             _ => return Ok(items),
         }
     }
     Err(format!("{method} has too many pages"))
 }
 
+/// What opening a connection learnt: the server's description of itself, and
+/// for a stateless server the `_meta` every further request must carry.
+struct Opened {
+    greeting: Value,
+    meta: Option<Value>,
+}
+
+/// Asks with `server/discover` first, as the specification says, and falls back
+/// to `initialize`. `probe` is off for a server that cannot survive the asking.
+async fn open(link: &mut Link, probe: bool) -> Result<Opened, String> {
+    let client = json!({"name": "tenon-lock", "version": env!("CARGO_PKG_VERSION")});
+    let meta = json!({mcp::META_VERSION: mcp::STATELESS, mcp::META_CAPABILITIES: {},
+        mcp::META_CLIENT: client});
+    let discover = internal_id("discover");
+    let initialize = internal_id(0);
+    let stateless = |reply: &Value| Opened {
+        greeting: reply["result"].clone(),
+        meta: Some(meta.clone()),
+    };
+    let mut probing = false;
+    if probe {
+        let request = json!({"jsonrpc": "2.0", "id": discover, "method": mcp::DISCOVER,
+            "params": {"_meta": meta}});
+        post(link, request).await?;
+        match tokio::time::timeout(PROBE_TIMEOUT, answer_to(link, &[&discover])).await {
+            Ok(reply) => {
+                let reply = reply?;
+                if mcp::discovered(&reply) {
+                    return Ok(stateless(&reply));
+                }
+                if mcp::modern_error(&reply) {
+                    return Err(format!("server/discover failed: {}", reply["error"]));
+                }
+            }
+            Err(_) => probing = true,
+        }
+    }
+    let hello = json!({"jsonrpc": "2.0", "id": initialize, "method": "initialize", "params":
+        {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}});
+    post(link, hello).await?;
+    let settle = async {
+        let mut refused = None;
+        loop {
+            let reply = answer_to(link, &[&initialize, &discover]).await?;
+            if reply["id"] == discover {
+                // A slow stateless server answering after all.
+                if mcp::discovered(&reply) {
+                    return Ok(stateless(&reply));
+                }
+                probing = false;
+            } else if let Some(error) = reply.get("error") {
+                refused = Some(format!("initialize failed: {error}"));
+            } else {
+                post(
+                    link,
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                )
+                .await?;
+                return Ok(Opened {
+                    greeting: reply["result"].clone(),
+                    meta: None,
+                });
+            }
+            if !probing && let Some(refused) = refused.take() {
+                return Err(refused);
+            }
+        }
+    };
+    tokio::time::timeout(CAPTURE_TIMEOUT, settle)
+        .await
+        .map_err(|_| "initialize timed out".to_string())?
+}
+
 /// Greets a server and reads what it would put in front of the model. Tools are
 /// read only when `tools` is set.
-async fn greet(link: &mut Link, tools: bool) -> Result<(Vec<Value>, Surface), String> {
-    let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "tenon-lock", "version": env!("CARGO_PKG_VERSION")}});
-    let greeting = call(link, 0, "initialize", hello).await?;
-    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    link.to_server
-        .send(ready)
-        .await
-        .map_err(|_| "the server exited".to_string())?;
+async fn greet(link: &mut Link, tools: bool, probe: bool) -> Result<(Vec<Value>, Surface), String> {
+    let Opened { greeting, meta } = open(link, probe).await?;
+    let meta = meta.as_ref();
     let tools = match tools {
-        true => pages(link, "tools/list", "tools").await?,
+        true => pages(link, "tools/list", "tools", meta).await?,
         false => Vec::new(),
     };
     let prompts = match greeting["capabilities"].get("prompts") {
-        Some(_) => pages(link, "prompts/list", "prompts").await?,
+        Some(_) => pages(link, "prompts/list", "prompts", meta).await?,
         None => Vec::new(),
     };
     let surface = Surface::new(greeting["instructions"].as_str(), &prompts);
@@ -309,16 +400,27 @@ async fn live(
             transport::shielded(spec, shield, empty, DriftMode::Quarantine, Mode::Audit)
                 .await
                 .map_err(text)?;
-        let (_, surface) = greet(&mut session.link, false).await?;
+        let (_, surface) = greet(&mut session.link, false, true).await?;
         return Ok((tools, surface));
     }
-    let mut link = if spec.command.is_some() {
-        transport::stdio(spec)
-    } else {
-        transport::http(spec)
-    }
-    .map_err(text)?;
-    let (tools, surface) = greet(&mut link, true).await?;
+    let connect = || {
+        if spec.command.is_some() {
+            transport::stdio(spec)
+        } else {
+            transport::http(spec)
+        }
+        .map_err(text)
+    };
+    let mut link = connect()?;
+    let (tools, surface) = match greet(&mut link, true, true).await {
+        // An older server that exits on an unknown first request: start it
+        // again and greet it the only way it knows.
+        Err(error) if error.contains(CLOSED) || error.contains("the server exited") => {
+            link = connect()?;
+            greet(&mut link, true, false).await?
+        }
+        greeted => greeted?,
+    };
     Ok((
         McpLock::from_tools(&tools).map_err(|e| e.to_string())?,
         surface,

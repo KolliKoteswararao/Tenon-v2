@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 
 use crate::bridge::{Bridge, HoldOutcome};
 use crate::classify::{ToolProfile, profile};
+use crate::mcp;
 use crate::paths::Sandbox;
 use crate::policy::{Mode, Verdict, describe_change, judge_call, may_send, visible};
 use crate::rpc;
@@ -59,6 +60,9 @@ struct Catalog {
     /// Name to description, for every tool the server lists.
     tools: HashMap<String, String>,
     blocked: BTreeSet<String>,
+    /// How long the server said its list stays good, and who it says it is.
+    ttl_ms: u64,
+    server_info: Value,
 }
 
 struct Pending {
@@ -90,6 +94,9 @@ struct Shared {
     /// Ids of queued writes the client has given up on.
     cancelled: Mutex<BTreeSet<String>>,
     catalog: RwLock<Option<Arc<Catalog>>>,
+    /// The `_meta` of a stateless client's latest request, repeated on the
+    /// gateway's own requests. `None` for a client that said `initialize`.
+    client_meta: Mutex<Option<Value>>,
     refresh: tokio::sync::Mutex<()>,
     /// Bumped by every `list_changed`, so a fetch already running is redone.
     generation: AtomicU64,
@@ -145,6 +152,7 @@ impl Engine {
             internal: Mutex::default(),
             cancelled: Mutex::default(),
             catalog: RwLock::default(),
+            client_meta: Mutex::default(),
             refresh: tokio::sync::Mutex::default(),
             generation: AtomicU64::new(0),
             next_internal: AtomicU64::new(0),
@@ -196,6 +204,22 @@ impl Engine {
             .as_ref()
             .is_none_or(|s| s.killed.load(Ordering::SeqCst))
     }
+}
+
+/// The answer to the client's `tools/list`. A stateless client requires the
+/// result to say it is complete and how long it may be cached; the list is this
+/// session's own, so nothing else may share it.
+fn listing(catalog: &Catalog, stateless: bool) -> Value {
+    let mut result = json!({"tools": catalog.visible});
+    if stateless {
+        result["resultType"] = json!("complete");
+        result["ttlMs"] = json!(catalog.ttl_ms);
+        result["cacheScope"] = json!("private");
+        if !catalog.server_info.is_null() {
+            result["_meta"] = json!({mcp::META_SERVER: catalog.server_info});
+        }
+    }
+    result
 }
 
 impl Shared {
@@ -310,18 +334,22 @@ impl Shared {
         let _one_at_a_time = self.refresh.lock().await;
         loop {
             let generation = self.generation.load(Ordering::SeqCst);
-            let tools = self.fetch_tools().await?;
+            let (tools, last_page) = self.fetch_tools().await?;
             if generation != self.generation.load(Ordering::SeqCst) {
                 continue;
             }
-            let catalog = Arc::new(self.assess(&tools).await?);
+            let mut catalog = self.assess(&tools).await?;
+            catalog.ttl_ms = last_page["ttlMs"].as_u64().unwrap_or(0);
+            catalog.server_info = sanitize_value(&last_page["_meta"][mcp::META_SERVER]).0;
+            let catalog = Arc::new(catalog);
             *self.catalog.write().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&catalog));
             return Ok(catalog);
         }
     }
 
-    async fn fetch_tools(&self) -> Result<Vec<Value>, String> {
+    /// Every tool, and the result that carried the last of them.
+    async fn fetch_tools(&self) -> Result<(Vec<Value>, Value), String> {
         let mut tools = Vec::new();
         let mut cursor: Option<Value> = None;
         for _ in 0..MAX_PAGES {
@@ -329,7 +357,10 @@ impl Shared {
             let id = json!(format!("{}{number}", rpc::INTERNAL_ID));
             let (answer, waiting) = oneshot::channel();
             locked(&self.internal).insert(id.to_string(), answer);
-            let params = cursor.take().map_or(json!({}), |c| json!({"cursor": c}));
+            let mut params = cursor.take().map_or(json!({}), |c| json!({"cursor": c}));
+            if let Some(meta) = locked(&self.client_meta).clone() {
+                params["_meta"] = meta;
+            }
             let request =
                 json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params});
             if !self.forward(request).await {
@@ -345,7 +376,7 @@ impl Shared {
             tools.extend(page.iter().cloned());
             match reply["result"].get("nextCursor") {
                 Some(next) if !next.is_null() => cursor = Some(next.clone()),
-                _ => return Ok(tools),
+                _ => return Ok((tools, reply["result"].clone())),
             }
         }
         Err("tools/list has too many pages".into())
@@ -465,11 +496,16 @@ impl Shared {
             .await;
             return;
         }
+        if let Some(meta) = mcp::client_meta(&message) {
+            *locked(&self.client_meta) = Some(meta);
+        } else if method == "initialize" {
+            *locked(&self.client_meta) = None;
+        }
         match method.as_str() {
             "tools/list" => match self.load_catalog().await {
                 Ok(catalog) => {
-                    self.reply(rpc::result(&id, json!({"tools": catalog.visible})))
-                        .await;
+                    let listed = listing(&catalog, mcp::version(&message).is_some());
+                    self.reply(rpc::result(&id, listed)).await;
                 }
                 Err(reason) => {
                     self.reply(rpc::error(&id, rpc::BLOCKED, format!("tenon: {reason}")))
@@ -796,8 +832,8 @@ impl Shared {
         })
     }
 
-    /// Delivers an `initialize` or `prompts/list` answer without whatever in it
-    /// was never approved.
+    /// Delivers an `initialize`, `server/discover` or `prompts/list` answer
+    /// without whatever in it was never approved.
     async fn deliver_surface(&self, mut message: Value) {
         let Some(surface) = self.surface() else {
             return self.reply(message).await;
@@ -879,7 +915,9 @@ impl Shared {
                 this.publish(json!({"type": "taint"}));
             }
             match entry.method.as_str() {
-                "initialize" | "prompts/list" => this.deliver_surface(message).await,
+                "initialize" | mcp::DISCOVER | "prompts/list" => {
+                    this.deliver_surface(message).await;
+                }
                 _ => this.reply(message).await,
             }
             return;

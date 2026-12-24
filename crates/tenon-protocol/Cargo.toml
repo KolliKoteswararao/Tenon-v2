@@ -2,6 +2,7 @@
 name = "tenon-protocol"
 description = "Agent-TCP frames, Ed25519 identity, replay/taint/quota primitives, tool lockfiles and signed receipts"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

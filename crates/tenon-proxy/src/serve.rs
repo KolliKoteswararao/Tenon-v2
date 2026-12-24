@@ -7,15 +7,16 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures_util::stream;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::engine::Engine;
+use crate::mcp;
 use crate::rpc;
 
 /// Runs until the client closes stdin. All output goes through one writer task.
@@ -52,9 +53,17 @@ pub async fn stdio(engine: Engine) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Who a message from the server is for.
+enum Waiter {
+    /// A request with one answer.
+    Once(oneshot::Sender<Value>),
+    /// `subscriptions/listen`: its notifications, then its answer.
+    Stream(mpsc::Sender<Value>),
+}
+
 struct Front {
     from_client: mpsc::Sender<Value>,
-    waiting: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    waiting: Mutex<HashMap<String, Waiter>>,
     pushed: broadcast::Sender<String>,
     port: u16,
 }
@@ -82,28 +91,96 @@ pub async fn http(engine: Engine, listener: tokio::net::TcpListener) -> std::io:
     let router_front = Arc::clone(&front);
     tokio::spawn(async move {
         while let Some(message) = to_client.recv().await {
-            let waiter = match (rpc::id(&message), rpc::method(&message)) {
-                (Some(id), None) => front
-                    .waiting
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id.to_string()),
-                _ => None,
-            };
-            match waiter {
-                Some(waiter) => {
-                    let _ = waiter.send(message);
-                }
-                None => {
-                    let _ = front.pushed.send(message.to_string());
-                }
-            }
+            front.route(message).await;
         }
     });
     let app = Router::new()
         .route("/mcp", post(receive).get(events))
         .with_state(router_front);
     axum::serve(listener, app).await
+}
+
+impl Front {
+    fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<String, Waiter>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn route(&self, message: Value) {
+        if let (Some(id), None) = (rpc::id(&message), rpc::method(&message)) {
+            let waiter = self.waiters().remove(&id.to_string());
+            match waiter {
+                Some(Waiter::Once(waiter)) => drop(waiter.send(message)),
+                Some(Waiter::Stream(stream)) => drop(stream.send(message).await),
+                None => drop(self.pushed.send(message.to_string())),
+            }
+            return;
+        }
+        let subscription = &message["params"]["_meta"][mcp::META_SUBSCRIPTION];
+        let stream = match self.waiters().get(&subscription.to_string()) {
+            Some(Waiter::Stream(stream)) => Some(stream.clone()),
+            _ => None,
+        };
+        match stream {
+            // A reader that stopped reading loses notifications rather than
+            // stalling every other request.
+            Some(stream) => drop(stream.try_send(message)),
+            None => drop(self.pushed.send(message.to_string())),
+        }
+    }
+}
+
+/// A stateless client cancels by closing the connection. Dropped while still
+/// armed, this tells the engine, and so the server.
+struct Abandon {
+    front: Arc<Front>,
+    id: Value,
+    armed: bool,
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        if !self.armed || self.front.waiters().remove(&self.id.to_string()).is_none() {
+            return;
+        }
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": self.id}});
+        let engine = self.front.from_client.clone();
+        tokio::spawn(async move { drop(engine.send(cancel).await) });
+    }
+}
+
+fn answered(reply: &Value, stateless: bool) -> Response {
+    let status = match stateless {
+        true => StatusCode::from_u16(mcp::status(reply)).unwrap_or(StatusCode::OK),
+        false => StatusCode::OK,
+    };
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        reply.to_string(),
+    )
+        .into_response()
+}
+
+/// The response stream of one `subscriptions/listen`.
+fn listening(messages: mpsc::Receiver<Value>, abandon: Abandon) -> Response {
+    let updates = stream::unfold(
+        (messages, abandon),
+        |(mut messages, mut abandon)| async move {
+            let message = messages.recv().await?;
+            if message.get("method").is_none() {
+                abandon.armed = false;
+            }
+            let event = Event::default().data(message.to_string());
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (messages, abandon),
+            ))
+        },
+    );
+    Sse::new(updates)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Only local programs: no web origin, and no rebound hostname.
@@ -124,31 +201,59 @@ async fn receive(State(front): State<Arc<Front>>, headers: HeaderMap, body: Byte
     if !message.is_object() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let answer = match (rpc::id(&message), rpc::method(&message)) {
-        (Some(id), Some(_)) => {
-            let (sender, receiver) = oneshot::channel();
-            let mut waiting = front.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            if waiting.contains_key(&id.to_string()) {
-                return StatusCode::CONFLICT.into_response();
-            }
-            waiting.insert(id.to_string(), sender);
-            Some(receiver)
+    let stateless = mcp::version(&message).is_some();
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    if let Some(reason) = mcp::mismatch(get, &message) {
+        let id = rpc::id(&message).cloned().unwrap_or(Value::Null);
+        let refused = rpc::error(&id, mcp::HEADER_MISMATCH, reason);
+        return answered(&refused, true);
+    }
+    let id = match (rpc::id(&message), rpc::method(&message)) {
+        (Some(id), Some(_)) => id.clone(),
+        _ => {
+            return match front.from_client.send(message).await {
+                Ok(()) => StatusCode::ACCEPTED.into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
         }
-        _ => None,
+    };
+    let listen = stateless && rpc::method(&message) == Some(mcp::LISTEN);
+    let (once, answer) = oneshot::channel();
+    let (many, messages) = mpsc::channel(64);
+    {
+        let mut waiting = front.waiters();
+        if waiting.contains_key(&id.to_string()) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let waiter = match listen {
+            true => Waiter::Stream(many),
+            false => Waiter::Once(once),
+        };
+        waiting.insert(id.to_string(), waiter);
+    }
+    let mut abandon = Abandon {
+        front: Arc::clone(&front),
+        id,
+        armed: false,
     };
     if front.from_client.send(message).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match answer {
-        None => StatusCode::ACCEPTED.into_response(),
-        Some(receiver) => match receiver.await {
-            Ok(reply) => (
-                [(header::CONTENT_TYPE, "application/json")],
-                reply.to_string(),
-            )
-                .into_response(),
-            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-        },
+    // An older client that drops the connection has not cancelled anything.
+    abandon.armed = stateless;
+    if listen {
+        return listening(messages, abandon);
+    }
+    let reply = answer.await;
+    abandon.armed = false;
+    match reply {
+        Ok(reply) => answered(&reply, stateless),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
 

@@ -10,6 +10,7 @@ use crate::finding::Severity;
 use crate::lex::Lang;
 use crate::scope::{Facts, Origin};
 use crate::source::Source;
+use crate::sql;
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -95,6 +96,16 @@ re!(
     r"(?m)^\s*from\s+pickle\s+import\b[^\n]*\bloads\b"
 );
 re!(BARE_LOADS, r"\bloads\s*\(");
+re!(
+    YAML_IMPORT,
+    r"(?m)^[ \t]*import[ \t]+(?:[\w.]+(?:[ \t]+as[ \t]+\w+)?[ \t]*,[ \t]*)*yaml\b(?:[ \t]+as[ \t]+(\w+))?"
+);
+re!(
+    YAML_FROM,
+    r"(?m)^[ \t]*from[ \t]+yaml[ \t]+import[ \t]+(\([^)]*\)|[^\n]+)"
+);
+// The loaders that build any object the document names.
+re!(UNSAFE_LOADER, r"^(?:\w+\.)?C?(?:Unsafe)?Loader$");
 
 re!(
     HTTP_TRANSPORT,
@@ -164,10 +175,23 @@ re!(
     r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:(?:util\.)?promisify\(\s*)?(?:([A-Za-z_$][\w$]*)\.)?((?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)|[A-Za-z_$][\w$]*)\b"
 );
 re!(CALL, r"\b([A-Za-z_$][\w$]*)\s*(?:\?\.)?\(");
+// `cp[..]` or `require("child_process")[..]`: the bracket ends the match.
 re!(
-    COMPUTED_CALL,
-    r#"\b([A-Za-z_$][\w$]*)\s*\[\s*["'](exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)["']\s*\]\s*\("#
+    COMPUTED,
+    r#"(?:\b([A-Za-z_$][\w$]*)|require\(\s*["'](?:node:)?child_process["']\s*\))\s*\["#
 );
+// Only quoted words joined by `+`.
+re!(
+    JOINED,
+    r#"^(?:\s*(?:"\w*"|'\w*'|`\w*`)\s*\+)*\s*(?:"\w*"|'\w*'|`\w*`)\s*$"#
+);
+re!(WORD, r#"["'`](\w*)["'`]"#);
+// Ways of writing a name so that it cannot be read off the page.
+re!(
+    DISGUISE,
+    r#"fromCharCode|\batob\s*\(|\bbase64\b|b64decode|\bchr\s*\(|\.(?:join|reverse|concat|replace|decode)\s*\(|\$\{|["'`]\s*\+|\+\s*["'`]"#
+);
+re!(PY_GETATTR, r"\bgetattr\s*\(");
 re!(SHELL_TRUE, r"\bshell\s*:\s*true\b");
 re!(
     SHELL_LITERAL,
@@ -600,6 +624,72 @@ fn evaluation(s: &Source, hits: &mut Vec<Hit>) {
         }
         Lang::Go | Lang::Rust => {}
     }
+    if s.lang == Lang::Python {
+        yaml(s, hits);
+    }
+}
+
+/// `yaml.load` with a loader that can run code, from PyYAML only: other
+/// libraries have a `yaml.load` that is safe.
+fn yaml(s: &Source, hits: &mut Vec<Hit>) {
+    let modules: HashSet<&str> = YAML_IMPORT
+        .captures_iter(&s.code)
+        .map(|c| c.get(1).map_or("yaml", |alias| alias.as_str()))
+        .collect();
+    let imported: HashSet<&str> = YAML_FROM
+        .captures_iter(&s.code)
+        .filter_map(|c| c.get(1))
+        .flat_map(|list| list.as_str().split(','))
+        .map(|item| item.trim_matches(|c: char| c.is_whitespace() || "()".contains(c)))
+        .collect();
+    // Whether a loader's local name stands for a safe one, asked once each.
+    let mut safe: HashMap<&str, bool> = HashMap::new();
+    for c in PY_CALL.captures_iter(&s.code) {
+        let (Some(whole), Some(name)) = (c.get(0), c.get(2)) else {
+            continue;
+        };
+        let name = name.as_str();
+        if !["load", "load_all", "unsafe_load", "unsafe_load_all"].contains(&name) {
+            continue;
+        }
+        let ours = match c.get(1) {
+            Some(receiver) => modules.contains(receiver.as_str()),
+            None => {
+                imported.contains(name)
+                    && s.byte_before(whole.start()) != b'.'
+                    && !s.ends_with_before(whole.start(), "def")
+            }
+        };
+        let Some(args) = s.args(whole.start()).filter(|_| ours) else {
+            continue;
+        };
+        let [Some(first), second] = s.leading_args(&args) else {
+            continue;
+        };
+        if !s.is_dynamic(first) {
+            continue;
+        }
+        let unsafe_loader = name.starts_with("unsafe")
+            || second.is_none_or(|second| {
+                let text = s.nc[second].trim();
+                let value = text
+                    .strip_prefix("Loader")
+                    .and_then(|rest| rest.trim_start().strip_prefix('='))
+                    .map_or(text, str::trim);
+                // `from yaml import CSafeLoader as Loader` is the safe one.
+                let renamed = || {
+                    ["SafeLoader", "CSafeLoader"].iter().any(|loader| {
+                        s.code.contains(&format!("{loader} as {value}"))
+                            || s.code.contains(&format!("{value} = yaml.{loader}"))
+                    })
+                };
+                text.is_empty()
+                    || UNSAFE_LOADER.is_match(value) && !*safe.entry(value).or_insert_with(renamed)
+            });
+        if unsafe_loader {
+            hits.push(Hit::new("TENON-EXEC-01", whole.start()));
+        }
+    }
 }
 
 const SHELL_STRING: [&str; 3] = ["exec", "execSync", "execAsync"];
@@ -713,11 +803,113 @@ fn judge_child_process(
     }
 }
 
+/// What a computed member name comes to.
+enum Key {
+    Name(String),
+    /// Assembled so as not to be read.
+    Disguised,
+    Unknown,
+}
+
+fn resolve_key(s: &Source, range: Range<usize>, depth: usize) -> Key {
+    // A name is short. The caps keep a hostile file linear.
+    if range.len() > 200 {
+        return Key::Unknown;
+    }
+    let text = s.nc[range.clone()].trim();
+    let words = || WORD.captures_iter(text).filter_map(|c| c.get(1));
+    if JOINED.is_match(text) {
+        return Key::Name(words().map(|w| w.as_str()).collect());
+    }
+    let lone = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if lone && depth < 3 {
+        // The nearest earlier `name = value` on one line.
+        let near = s.around(range.start, 4000, 0);
+        let head = &s.code[near.start..range.start];
+        let found = head.rmatch_indices(text).take(32).find_map(|(at, _)| {
+            let at = near.start + at;
+            let rest = &s.code[at + text.len()..];
+            let value = rest.trim_start().strip_prefix('=')?;
+            let start = s.code.len() - value.len();
+            (!value.starts_with(['=', '>'])).then(|| {
+                let length = value.find(['\n', ';']).unwrap_or(value.len());
+                start..start + length
+            })
+        });
+        return found.map_or(Key::Unknown, |value| resolve_key(s, value, depth + 1));
+    }
+    // `sync ? "execFileSync" : "execFile"` is as risky as its worst choice.
+    if text.contains('?') {
+        let known: Vec<&str> = words().filter_map(|w| known_call(w.as_str())).collect();
+        let worst = known.iter().find(|k| SHELL_STRING.contains(k));
+        return worst
+            .or(known.first())
+            .map_or(Key::Unknown, |name| Key::Name(name.to_string()));
+    }
+    match DISGUISE.is_match(text) {
+        true => Key::Disguised,
+        false => Key::Unknown,
+    }
+}
+
+/// `cp["exec" + "Sync"]` and its kind: the function it names, the offset of
+/// the closing bracket, and where the expression starts.
+fn computed_calls<'s>(
+    s: &'s Source<'_>,
+    modules: &HashSet<&'s str>,
+) -> Vec<(&'static str, usize, usize)> {
+    let mut found = Vec::new();
+    for c in COMPUTED.captures_iter(&s.nc) {
+        let Some(whole) = c.get(0) else {
+            continue;
+        };
+        if !s.in_code(whole.start()) || c.get(1).is_some_and(|m| !modules.contains(m.as_str())) {
+            continue;
+        }
+        let open = whole.end() - 1;
+        let close = s.closing(open);
+        if close >= s.code.len() {
+            continue;
+        }
+        let original = match resolve_key(s, open + 1..close, 0) {
+            Key::Name(name) => known_call(&name),
+            Key::Disguised => Some("exec"),
+            Key::Unknown => None,
+        };
+        if let Some(original) = original {
+            found.push((original, close, whole.start()));
+        }
+    }
+    found
+}
+
 fn js_shell(s: &Source, hits: &mut Vec<Hit>) {
     if !CHILD_PROCESS.is_match(&s.nc) {
         return;
     }
-    let known = child_process(s);
+    let mut known = child_process(s);
+    let computed = computed_calls(s, &known.modules);
+    // `const run = cp["exec" + "Sync"]` is another name for it.
+    for &(original, close, start) in &computed {
+        if s.code[close + 1..].trim_start().starts_with('(') {
+            continue;
+        }
+        let Some(before) = s.code[..start].trim_end().strip_suffix('=') else {
+            continue;
+        };
+        let before = before.trim_end();
+        let from = before
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .map_or(0, |i| i + 1);
+        if from < before.len() {
+            known
+                .functions
+                .insert(&s.code[from..before.len()], original);
+        }
+    }
     let shell_options = positions(&SHELL_TRUE, &s.code);
     for c in CALL.captures_iter(&s.code) {
         let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
@@ -746,16 +938,37 @@ fn js_shell(s: &Source, hits: &mut Vec<Hit>) {
         judge_child_process(s, original, whole.start(), &shell_options, hits);
     }
     // `cp["exec"](x)`.
-    for c in COMPUTED_CALL.captures_iter(&s.nc) {
-        let (Some(whole), Some(module), Some(name)) = (c.get(0), c.get(1), c.get(2)) else {
-            continue;
-        };
-        if s.in_code(whole.start())
-            && known.modules.contains(module.as_str())
-            && let Some(original) = known_call(name.as_str())
-        {
-            judge_child_process(s, original, whole.end() - 1, &shell_options, hits);
+    for (original, close, _) in computed {
+        if s.code[close + 1..].trim_start().starts_with('(') {
+            judge_child_process(s, original, close, &shell_options, hits);
         }
+    }
+}
+
+/// Whether `module.function`, called at `offset`, hands input to a shell.
+fn python_runs_shell(
+    s: &Source,
+    module: &str,
+    function: &str,
+    offset: usize,
+    shell_options: &[usize],
+) -> bool {
+    match (module, function) {
+        ("os", "system" | "popen")
+        | ("subprocess", "getoutput" | "getstatusoutput")
+        | (_, "create_subprocess_shell") => dynamic_first_arg(s, offset),
+        ("subprocess", "run" | "call" | "check_output" | "check_call" | "Popen") => {
+            s.args(offset).is_some_and(|args| {
+                let Some(first) = s.leading_args(&args)[0].clone() else {
+                    return false;
+                };
+                (any_within(shell_options, &args) && s.is_dynamic(first.clone()))
+                    || PY_SHELL_LIST
+                        .find(&s.nc[first.clone()])
+                        .is_some_and(|m| s.is_dynamic(first.start + m.end()..first.end))
+            })
+        }
+        _ => false,
     }
 }
 
@@ -801,25 +1014,36 @@ fn python_shell(s: &Source, hits: &mut Vec<Hit>) {
                 .copied()
                 .unwrap_or(("", name.as_str())),
         };
-        let found = match (module, function) {
-            ("os", "system" | "popen")
-            | ("subprocess", "getoutput" | "getstatusoutput")
-            | (_, "create_subprocess_shell") => dynamic_first_arg(s, whole.start()),
-            ("subprocess", "run" | "call" | "check_output" | "check_call" | "Popen") => {
-                s.args(whole.start()).is_some_and(|args| {
-                    let Some(first) = s.leading_args(&args)[0].clone() else {
-                        return false;
-                    };
-                    (any_within(&shell_options, &args) && s.is_dynamic(first.clone()))
-                        || PY_SHELL_LIST
-                            .find(&s.nc[first.clone()])
-                            .is_some_and(|m| s.is_dynamic(first.start + m.end()..first.end))
-                })
-            }
-            _ => false,
-        };
-        if found {
+        if python_runs_shell(s, module, function, whole.start(), &shell_options) {
             hits.push(Hit::new("TENON-EXEC-02", whole.start()));
+        }
+    }
+    // `getattr(os, "sys" + "tem")(x)`.
+    for m in PY_GETATTR.find_iter(&s.code) {
+        let Some(args) = s.args(m.start()) else {
+            continue;
+        };
+        let [Some(object), Some(key)] = s.leading_args(&args) else {
+            continue;
+        };
+        if object.len() > 64 {
+            continue;
+        }
+        let Some(&module) = modules.get(s.code[object].trim()) else {
+            continue;
+        };
+        // The result of `getattr` must itself be called.
+        if args.end >= s.code.len() || !s.code[args.end + 1..].trim_start().starts_with('(') {
+            continue;
+        }
+        let function = match resolve_key(s, key, 0) {
+            Key::Name(name) => name,
+            Key::Disguised if module == "os" => "system".to_string(),
+            Key::Disguised => "run".to_string(),
+            Key::Unknown => continue,
+        };
+        if python_runs_shell(s, module, &function, args.end, &shell_options) {
+            hits.push(Hit::new("TENON-EXEC-02", m.start()));
         }
     }
 }
@@ -952,6 +1176,7 @@ fn execution(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     }
     file_paths(s, facts, hits);
     read_only_sql(s, hits);
+    sql::injection(s, facts, hits);
     for m in PASSTHROUGH.find_iter(&s.code) {
         hits.push(Hit::new("TENON-SCHEMA-01", m.start()).fix(".passthrough()", ".strict()"));
     }

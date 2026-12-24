@@ -1,7 +1,7 @@
 //! Upstream connections. Each is a pair of channels, so the engine does not
 //! care whether a server is a child process, a URL or a shielded URL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::config::{ServerSpec, expand};
+use crate::mcp::{self, ParamHeaders};
 use crate::policy::Mode;
 use crate::rpc;
 use crate::sse::SseParser;
@@ -173,6 +174,8 @@ struct Http {
     headers: Arc<BTreeMap<String, String>>,
     shield: Option<Arc<Renewal>>,
     session: Arc<RwLock<Arc<Session>>>,
+    /// From the tool lists seen on this connection.
+    params: Arc<RwLock<ParamHeaders>>,
 }
 
 enum Failure {
@@ -208,6 +211,7 @@ impl Http {
         session: &Session,
         method: reqwest::Method,
         payload: &[u8],
+        message: &Value,
     ) -> Result<reqwest::RequestBuilder, String> {
         let mut request = self
             .client
@@ -216,16 +220,27 @@ impl Http {
         for (name, value) in self.headers.iter() {
             request = request.header(name, value);
         }
-        let (upstream, version) = session
-            .mcp
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(upstream) = upstream {
-            request = request.header("mcp-session-id", upstream);
+        let stateless = mcp::headers(
+            message,
+            &self.params.read().unwrap_or_else(PoisonError::into_inner),
+        );
+        // A stateless request describes itself; an older one is described by
+        // what its `initialize` negotiated.
+        if stateless.is_empty() {
+            let (upstream, version) = session
+                .mcp
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(upstream) = upstream {
+                request = request.header("mcp-session-id", upstream);
+            }
+            if let Some(version) = version {
+                request = request.header(mcp::H_VERSION, version);
+            }
         }
-        if let Some(version) = version {
-            request = request.header("mcp-protocol-version", version);
+        for (name, value) in stateless {
+            request = request.header(name, value);
         }
         if let (Some(renewal), Some(id)) = (&self.shield, &session.id) {
             let seq = session.seq.fetch_add(1, Ordering::SeqCst);
@@ -297,6 +312,10 @@ impl Http {
 
     async fn deliver(&self, session: &Session, message: &Value, incoming: &mpsc::Sender<Value>) {
         if let Value::Object(object) = message {
+            if let Some(tools) = message["result"]["tools"].as_array() {
+                let mut params = self.params.write().unwrap_or_else(PoisonError::into_inner);
+                params.learn(tools);
+            }
             if object.get("id").is_some()
                 && let Some(version) = message["result"]["protocolVersion"].as_str()
             {
@@ -355,7 +374,7 @@ impl Http {
     ) -> Result<(), Failure> {
         let payload = message.to_string().into_bytes();
         let response = self
-            .request(session, reqwest::Method::POST, &payload)?
+            .request(session, reqwest::Method::POST, &payload, message)?
             .header("content-type", "application/json")
             .body(payload)
             .send()
@@ -380,7 +399,16 @@ impl Http {
         }
         let text = response.text().await.map_err(|e| e.to_string())?;
         match serde_json::from_str::<Value>(&text) {
-            Ok(reply) if reply.get("jsonrpc").is_some() => {
+            Ok(mut reply) if reply.get("jsonrpc").is_some() => {
+                // A server that rejects a request before reading it answers
+                // with a null id, which nothing would be waiting for.
+                if !status.is_success()
+                    && rpc::id(&reply).is_none()
+                    && rpc::method(message).is_some()
+                    && let Some(id) = rpc::id(message)
+                {
+                    reply["id"] = id.clone();
+                }
                 self.deliver(session, &reply, incoming).await;
                 Ok(())
             }
@@ -393,7 +421,7 @@ impl Http {
     /// The optional server-to-client stream.
     async fn listen(self, incoming: mpsc::Sender<Value>) {
         let session = self.current();
-        let Ok(request) = self.request(&session, reqwest::Method::GET, b"") else {
+        let Ok(request) = self.request(&session, reqwest::Method::GET, b"", &Value::Null) else {
             return;
         };
         if let Ok(response) = request.send().await
@@ -409,10 +437,20 @@ fn run_http(http: Http, taint: TaintBarrier) -> Link {
     let (incoming, from_server) = mpsc::channel(DEPTH);
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
+        // Stateless requests still open, by id: closing one cancels it.
+        let mut open: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
         while let Some(message) = outgoing.recv().await {
+            if rpc::method(&message) == Some("notifications/cancelled")
+                && let Some(task) = open.remove(&message["params"]["requestId"].to_string())
+            {
+                task.abort();
+                continue;
+            }
+            let stateless = mcp::version(&message).is_some();
             let http = http.clone();
             let incoming = incoming.clone();
             let id = rpc::id(&message).cloned();
+            let key = id.as_ref().map(Value::to_string);
             let method = rpc::method(&message).map(str::to_string);
             let is_request = id.is_some() && method.is_some();
             let send = async move {
@@ -427,7 +465,12 @@ fn run_http(http: Http, taint: TaintBarrier) -> Link {
             };
             // Notifications keep their order; requests run side by side.
             if is_request {
-                tasks.spawn(send);
+                let key = stateless.then(|| key.clone()).flatten();
+                let task = tasks.spawn(send);
+                if let Some(key) = key {
+                    open.insert(key, task);
+                }
+                open.retain(|_, task| !task.is_finished());
             } else {
                 send.await;
             }
@@ -453,6 +496,7 @@ fn base(spec: &ServerSpec) -> Result<Http, TransportError> {
         ),
         shield: None,
         session: Arc::default(),
+        params: Arc::default(),
     })
 }
 

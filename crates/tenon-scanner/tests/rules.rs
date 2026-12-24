@@ -14,8 +14,8 @@ fn py(body: &str) -> String {
 fn every_rule_is_registered_once() {
     let ids: std::collections::BTreeSet<_> =
         tenon_scanner::rules::RULES.iter().map(|r| r.id).collect();
-    assert_eq!(tenon_scanner::rules::RULES.len(), 26);
-    assert_eq!(ids.len(), 26);
+    assert_eq!(tenon_scanner::rules::RULES.len(), 27);
+    assert_eq!(ids.len(), 27);
 }
 
 #[test]
@@ -614,5 +614,169 @@ fn graph_01_lethal_trifecta() {
         &ts(
             "server.tool(\"read_file\", async (a) => fs.readFile(SAFE));\nserver.tool(\"add\", async (a) => a);",
         ),
+    );
+}
+
+/// A TypeScript MCP tool whose handler receives `name`, `ids` and `limit`.
+fn tool(body: &str) -> String {
+    ts(&format!(
+        "server.tool(\"q\", {{ name: z.string(), ids: z.array(z.string()) }}, async ({{ name, ids, limit }}) => {{\n{body}\n}});"
+    ))
+}
+
+fn py_tool(body: &str) -> String {
+    py(&format!(
+        "@mcp.tool()\ndef q(name: str, ids: list, limit: int):\n    {body}"
+    ))
+}
+
+#[test]
+fn exec_05_sql_built_from_input() {
+    for body in [
+        "const r = await db.query(`SELECT * FROM users WHERE name = '${name}'`);",
+        "await db.query(\"SELECT * FROM users WHERE name = '\" + name + \"'\");",
+        "await db.execute(`\n  DELETE FROM users\n  WHERE name = '${name.trim()}'\n`);",
+        "const sql = `SELECT * FROM users WHERE name = '${name}'`;\nawait db.query(sql);",
+        "const who = name.toLowerCase();\nawait prisma.$queryRawUnsafe(`select id from t where n = '${who}'`);",
+    ] {
+        fires("TENON-EXEC-05", "src/a.ts", &tool(body));
+    }
+    fires(
+        "TENON-EXEC-05",
+        "src/a.ts",
+        &ts(
+            "export async function find(args) {\n  return db.all(`SELECT * FROM t WHERE id = ${args.id}`);\n}",
+        ),
+    );
+    for body in [
+        "cursor.execute(f\"SELECT * FROM users WHERE name = '{name}'\")",
+        "cursor.execute(\"SELECT * FROM users WHERE name = '%s'\" % name)",
+        "cursor.execute(\"SELECT * FROM users WHERE name = '{}'\".format(name))",
+        "session.execute(text(f\"UPDATE users SET name = '{name}'\"))",
+        "query = f\"SELECT * FROM users WHERE name = '{name}'\"\n    cursor.execute(query)",
+    ] {
+        fires("TENON-EXEC-05", "s.py", &py_tool(body));
+    }
+}
+
+#[test]
+fn exec_05_leaves_safe_sql_alone() {
+    for body in [
+        "await db.query(\"SELECT * FROM users WHERE name = $1\", [name]);",
+        "await db.query(sql`SELECT * FROM users WHERE name = ${name}`);",
+        "await prisma.$queryRaw`SELECT * FROM users WHERE name = ${name}`;",
+        "await db.query(`SELECT * FROM ${TABLE} WHERE id = $1`, [name]);",
+        "const table = \"users\";\nawait db.query(`SELECT * FROM ${table}`);",
+        "await db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => \"?\").join(\",\")})`, ids);",
+        "const marks = ids.map((_, i) => `$${i + 1}`).join(\",\");\nawait db.query(`SELECT * FROM t WHERE id IN (${marks})`, ids);",
+        "await db.query(`SELECT * FROM t LIMIT ${Number(limit)}`);",
+        "await db.query(`SELECT * FROM t ORDER BY id ${name === \"up\" ? \"ASC\" : \"DESC\"}`);",
+        "await db.query(format(\"SELECT * FROM %I\", name));",
+        "const where = [];\nwhere.push(\"a = $1\");\nconst clause = where.join(\" AND \");\nawait db.query(`SELECT * FROM t WHERE ${clause}`, [name]);",
+        // Not SQL, though the method name and the interpolation look alike.
+        "await app.get(`/users/${name}`);",
+        "await index.query(\"Select a file from \" + name);",
+        "// db.query(`SELECT * FROM t WHERE n = '${name}'`)",
+    ] {
+        silent("TENON-EXEC-05", "src/a.ts", &tool(body));
+    }
+    silent(
+        "TENON-EXEC-05",
+        "src/a.ts",
+        &ts(
+            "server.tool(\"q\", { dir: z.enum([\"asc\", \"desc\"]) }, async ({ dir }) => db.query(`SELECT * FROM t ORDER BY id ${dir}`));",
+        ),
+    );
+    for body in [
+        "cursor.execute(\"SELECT * FROM users WHERE name = %s\", (name,))",
+        "cursor.execute(f\"SELECT * FROM t LIMIT {limit}\")",
+        "cursor.execute(f\"SELECT * FROM t WHERE id IN ({','.join('?' * len(ids))})\", ids)",
+        "cursor.execute(f\"SELECT * FROM t WHERE id IN ({','.join('?' for _ in ids)})\", ids)",
+        "cursor.execute(sql.SQL(\"SELECT * FROM {}\").format(sql.Identifier(name)))",
+    ] {
+        silent("TENON-EXEC-05", "s.py", &py_tool(body));
+    }
+    // Code with nothing to do with MCP is out of scope.
+    silent(
+        "TENON-EXEC-05",
+        "src/a.ts",
+        "export const f = (name) => db.query(`SELECT * FROM t WHERE n = '${name}'`);\n",
+    );
+}
+
+#[test]
+fn exec_01_unsafe_yaml() {
+    for body in [
+        "return yaml.load(text, Loader=yaml.Loader)",
+        "return yaml.load(text)",
+        "return yaml.load(text, yaml.UnsafeLoader)",
+        "return yaml.load_all(text, Loader=yaml.CLoader)",
+        "return yaml.unsafe_load(text)",
+    ] {
+        fires(
+            "TENON-EXEC-01",
+            "s.py",
+            &py(&format!("import yaml\ndef f(text):\n    {body}")),
+        );
+    }
+    fires(
+        "TENON-EXEC-01",
+        "s.py",
+        &py("from yaml import load, Loader\ndef f(text):\n    return load(text, Loader=Loader)"),
+    );
+    for body in [
+        "return yaml.safe_load(text)",
+        "return yaml.load(text, Loader=yaml.SafeLoader)",
+        "return yaml.load(text, yaml.CSafeLoader)",
+        "return yaml.load(text, Loader=StrictLoader)",
+        "return yaml.load(\"a: 1\", Loader=yaml.Loader)",
+    ] {
+        silent(
+            "TENON-EXEC-01",
+            "s.py",
+            &py(&format!("import yaml\ndef f(text):\n    {body}")),
+        );
+    }
+    // ruamel's object is safe by default, whatever it is called.
+    silent(
+        "TENON-EXEC-01",
+        "s.py",
+        &py(
+            "from ruamel.yaml import YAML\nyaml = YAML()\ndef f(text):\n    return yaml.load(text)",
+        ),
+    );
+}
+
+#[test]
+fn exec_02_disguised_shell_call() {
+    let cp = "import * as cp from \"node:child_process\";\n";
+    for body in [
+        "cp[\"exec\" + \"Sync\"](c);",
+        "cp[`exec`](c);",
+        "const m = \"ex\" + \"ec\";\ncp[m](c);",
+        "const run = cp[\"exec\" + \"Sync\"];\nrun(c);",
+        "require(\"child_process\")[\"ex\" + \"ec\"](c);",
+        "cp[[\"ex\", \"ec\"].join(\"\")](c);",
+        "cp[atob(\"ZXhlYw==\")](c);",
+    ] {
+        fires("TENON-EXEC-02", "src/a.ts", &ts(&format!("{cp}{body}")));
+    }
+    for body in [
+        "cp[\"exec\" + \"Sync\"](\"ls -la\");",
+        "cp[\"spa\" + \"wn\"](\"git\", [ref]);",
+        "cp[sync ? \"execFileSync\" : \"execFile\"](\"git\", [ref]);",
+        "handlers[\"ex\" + \"ec\"](c);",
+    ] {
+        silent("TENON-EXEC-02", "src/a.ts", &ts(&format!("{cp}{body}")));
+    }
+    fires(
+        "TENON-EXEC-02",
+        "s.py",
+        &py("import os\ndef f(c):\n    getattr(os, \"sys\" + \"tem\")(c)"),
+    );
+    silent(
+        "TENON-EXEC-02",
+        "s.py",
+        &py("import os\ndef f(c):\n    getattr(os, \"get\" + \"env\")(c)"),
     );
 }

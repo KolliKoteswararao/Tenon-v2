@@ -7,6 +7,10 @@ an allowed call with its signed SQLite receipt about 2.6 ms end to end.
 
 Read [THREAT_MODEL.md](THREAT_MODEL.md) before relying on any of it.
 
+The proxy, the shield and `tenon lock` speak both kinds of MCP: the stateless
+2026-07-28 revision and the earlier ones that start with `initialize`
+(2025-06-18, 2025-11-25).
+
 ## Run it locally
 
 You need Rust 1.89 or later (with a C toolchain) and Node 22.
@@ -151,3 +155,7 @@ cargo test --workspace
 ```powershell
 npm --prefix apps/web test
 ```
+
+## License
+
+[Apache License 2.0](LICENSE).
