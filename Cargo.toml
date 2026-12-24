@@ -5,6 +5,7 @@ members = [
     "crates/tenon-protocol",
     "crates/tenon-scanner",
     "crates/tenon-proxy",
+    "crates/tenon-recourse",
     "crates/tenon-shield",
     "crates/tenon-cli",
     "crates/tenon-worker",

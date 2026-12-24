@@ -56,6 +56,8 @@ pub enum Decision {
     Block,
     Hold,
     Rst,
+    /// A recorded change was rolled back.
+    Undo,
 }
 
 /// What a caller reports; the actor adds position, chaining and signature.
@@ -72,11 +74,37 @@ pub struct Event {
     pub detail: String,
 }
 
+/// What a receipt says about undo. Signed with the rest of the body; absent on
+/// receipts that have nothing to say, so earlier chains hash as they did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoInfo {
+    pub workspace: String,
+    pub server: String,
+    /// `L0` to `L3`.
+    pub lane: String,
+    /// Links the receipts of one call to its write-ahead frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_hash: Option<String>,
+    pub reversible: bool,
+    /// Set on the receipt written once the server has answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outcome: bool,
+    /// The receipt an `UNDO` receipt rolls back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptBody {
     pub seq: u64,
     pub prev_hash: String,
     pub event: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recourse: Option<UndoInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +123,15 @@ fn body_hash(body_json: &str) -> String {
     sha256_hex(format!("tenon/v1/receipt-body\0{body_json}").as_bytes())
 }
 
+/// Work run on the writer thread, which owns the only connection.
+type Job = Box<dyn FnOnce(&mut Connection, &Keypair) + Send>;
+
 enum Command {
-    Append(Event, oneshot::Sender<Result<Receipt, ReceiptError>>),
+    Append(
+        Box<(Event, Option<UndoInfo>)>,
+        oneshot::Sender<Result<Receipt, ReceiptError>>,
+    ),
+    Run(Job),
 }
 
 /// Handle to the writer. The thread ends once every handle is gone.
@@ -108,12 +143,38 @@ pub struct ReceiptSender {
 impl ReceiptSender {
     /// Resolves once the receipt is committed.
     pub async fn append(&self, event: Event) -> Result<Receipt, ReceiptError> {
+        self.append_with(event, None).await
+    }
+
+    /// [`append`](Self::append) for a receipt that also says something about undo.
+    pub async fn append_with(
+        &self,
+        event: Event,
+        recourse: Option<UndoInfo>,
+    ) -> Result<Receipt, ReceiptError> {
         let (reply, result) = oneshot::channel();
         self.commands
-            .send(Command::Append(event, reply))
+            .send(Command::Append(Box::new((event, recourse)), reply))
             .await
             .map_err(|_| ReceiptError::Closed)?;
         result.await.map_err(|_| ReceiptError::Closed)?
+    }
+
+    /// Runs `job` on the writer thread, so that every write to the database, of
+    /// receipts or of anything linked to them, goes through one place.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection, &Keypair) -> T + Send + 'static,
+    ) -> Result<T, ReceiptError> {
+        let (reply, result) = oneshot::channel();
+        let job: Job = Box::new(move |connection, keypair| {
+            let _ = reply.send(job(connection, keypair));
+        });
+        self.commands
+            .send(Command::Run(job))
+            .await
+            .map_err(|_| ReceiptError::Closed)?;
+        result.await.map_err(|_| ReceiptError::Closed)
     }
 }
 
@@ -141,9 +202,15 @@ impl ReceiptLog {
         let writer = std::thread::Builder::new()
             .name("tenon-receipts".into())
             .spawn(move || {
-                while let Some(Command::Append(event, reply)) = queue.blocking_recv() {
-                    // A caller that stopped waiting still gets its receipt stored.
-                    let _ = reply.send(append(&mut connection, &keypair, event));
+                while let Some(command) = queue.blocking_recv() {
+                    match command {
+                        // A caller that stopped waiting still gets its receipt stored.
+                        Command::Append(event, reply) => {
+                            let (event, recourse) = *event;
+                            let _ = reply.send(append(&mut connection, &keypair, event, recourse));
+                        }
+                        Command::Run(job) => job(&mut connection, &keypair),
+                    }
                 }
             })
             .map_err(|_| ReceiptError::Closed)?;
@@ -178,10 +245,25 @@ fn append(
     connection: &mut Connection,
     keypair: &Keypair,
     event: Event,
+    recourse: Option<UndoInfo>,
 ) -> Result<Receipt, ReceiptError> {
     // IMMEDIATE takes the write lock before the head is read, so a second
     // process sharing the file cannot fork the chain.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = append_in(&transaction, keypair, event, recourse)?;
+    transaction.commit()?;
+    Ok(receipt)
+}
+
+/// Appends a receipt as part of a transaction the caller opened with
+/// [`TransactionBehavior::Immediate`], so that it is stored together with
+/// whatever it describes or not at all.
+pub fn append_in(
+    transaction: &Connection,
+    keypair: &Keypair,
+    event: Event,
+    recourse: Option<UndoInfo>,
+) -> Result<Receipt, ReceiptError> {
     let head: Option<(i64, String)> = transaction
         .query_row(
             "SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1",
@@ -190,7 +272,13 @@ fn append(
         )
         .optional()?;
     let (last_seq, prev_hash) = head.unwrap_or((0, GENESIS_HASH.to_string()));
-    let (receipt, body_json) = seal(keypair, last_seq.unsigned_abs() + 1, prev_hash, event)?;
+    let body = ReceiptBody {
+        seq: last_seq.unsigned_abs() + 1,
+        prev_hash,
+        event,
+        recourse,
+    };
+    let (receipt, body_json) = seal_body(keypair, body)?;
     transaction.execute(
         "INSERT INTO receipts (seq, session_id, body, hash, kid, signature)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -203,7 +291,6 @@ fn append(
             receipt.signature
         ],
     )?;
-    transaction.commit()?;
     Ok(receipt)
 }
 
@@ -220,7 +307,12 @@ pub fn seal(
         seq,
         prev_hash,
         event,
+        recourse: None,
     };
+    seal_body(keypair, body)
+}
+
+fn seal_body(keypair: &Keypair, body: ReceiptBody) -> Result<(Receipt, String), ReceiptError> {
     let body_json = to_canonical_string(&body)?;
     let hash = body_hash(&body_json);
     let signature = keypair.sign_bytes(&signed_message(&hash));
