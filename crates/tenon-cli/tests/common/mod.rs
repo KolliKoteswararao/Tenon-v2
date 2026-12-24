@@ -15,9 +15,12 @@ use tenon_protocol::crypto::{KeyRing, Keypair};
 use tenon_protocol::handshake::{ClientHandshake, Frame, H_PHASE, RequestProof};
 use tenon_protocol::lock::{DriftMode, McpLock};
 use tenon_protocol::now_ms;
+use tenon_protocol::receipt::ReceiptLog;
 use tenon_protocol::store::Scope;
 use tenon_proxy::bridge::Bridge;
+use tenon_proxy::config::Policy;
 use tenon_proxy::paths::Sandbox;
+use tenon_proxy::recourse::Recourse;
 use tenon_proxy::transport::Link;
 use tenon_proxy::{Engine, Mode, Options};
 use tenon_shield::{Shield, ShieldConfig};
@@ -109,6 +112,63 @@ pub async fn harness(drift: DriftMode, pinned: Option<Vec<Value>>) -> Harness {
     harness_with("127.0.0.1:0", state, token_file, drift, lock).await
 }
 
+/// A project on disk, as the binary finds it: `tenon.toml`, `.tenon/` and the
+/// workspace are all `root`. Undo is on, as `tenon proxy` would set it up.
+pub async fn harness_in(root: &Path, address: &str, server: &str, mode: Mode) -> Harness {
+    let policy = Policy::load(&root.join("tenon.toml")).unwrap();
+    let state = root.join(".tenon");
+    let token_file = state.join("bridge.token");
+    let bridge = bridge_at(address, &token_file).await.unwrap();
+    let key = tenon_proxy::keys::load_or_create(&state.join("receipts.key")).unwrap();
+    let receipts = ReceiptLog::open(&state.join("receipts.db"), key)
+        .unwrap()
+        .sender();
+    let sandbox = Sandbox::new(root, &[]).unwrap();
+    let recourse = Recourse::open(
+        &policy,
+        &state,
+        &sandbox,
+        Some(receipts.clone()),
+        server,
+        true,
+    )
+    .await
+    .map(Arc::new);
+    let (to_server, server_rx) = mpsc::channel(64);
+    let (server_tx, from_server) = mpsc::channel(64);
+    let engine = Engine::start(
+        Options {
+            server_name: server.into(),
+            client_id: "test".into(),
+            mode,
+            drift: DriftMode::Quarantine,
+            sandbox,
+            egress: BTreeSet::new(),
+            overrides: policy.overrides(),
+            pinned: None,
+            quarantined: BTreeSet::new(),
+            bridge: Arc::clone(&bridge),
+            receipts: Some(receipts),
+            hold_timeout: Duration::from_secs(10),
+            recourse,
+        },
+        Link {
+            to_server,
+            from_server,
+            taint: Default::default(),
+        },
+    );
+    Harness {
+        engine,
+        server_rx,
+        server_tx,
+        bridge,
+        workspace: tempfile::tempdir().unwrap(),
+        token_file,
+        _state: tempfile::tempdir().unwrap(),
+    }
+}
+
 /// A second server of the same workspace: same hub address and token file.
 pub async fn sibling(hub: &Harness) -> Harness {
     let address = hub.bridge.address().unwrap().to_string();
@@ -148,6 +208,7 @@ pub async fn harness_with(
             bridge: Arc::clone(&bridge),
             receipts: None,
             hold_timeout: Duration::from_secs(10),
+            recourse: None,
         },
         Link {
             to_server,

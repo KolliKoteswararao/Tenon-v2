@@ -9,6 +9,7 @@ pub mod launch;
 pub mod mcp;
 pub mod paths;
 pub mod policy;
+pub mod recourse;
 pub mod rpc;
 pub mod serve;
 pub mod sse;

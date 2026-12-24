@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,12 +11,15 @@ use tenon_protocol::lock::{DriftMode, LockDiff, McpLock, Surface, ToolsStatus};
 use tenon_protocol::receipt::ReceiptLog;
 
 use crate::bridge::Bridge;
-use crate::config::{Policy, ServerSpec, dashboard_origins, load_servers, spec_from_command};
+use crate::config::{
+    Policy, ServerSpec, dashboard_origins, expand, load_servers, spec_from_command,
+};
 use crate::engine::{Engine, Options};
 use crate::keys;
 use crate::mcp;
 use crate::paths::Sandbox;
 use crate::policy::Mode;
+use crate::recourse::Recourse;
 use crate::rpc;
 use crate::transport::{self, Link, ShieldIdentity};
 
@@ -109,7 +113,7 @@ fn identity(
     }))
 }
 
-async fn bridge(policy: &Policy, choice: Option<&str>, state: &Path) -> std::sync::Arc<Bridge> {
+async fn bridge(policy: &Policy, choice: Option<&str>, state: &Path) -> Arc<Bridge> {
     let address = choice.unwrap_or(&policy.proxy.bridge);
     if address == "off" {
         return Bridge::disabled();
@@ -128,6 +132,42 @@ async fn bridge(policy: &Policy, choice: Option<&str>, state: &Path) -> std::syn
         eprintln!("tenon: no live bridge on {address} ({error}); HOLD calls will be refused");
         Bridge::disabled()
     })
+}
+
+fn sandbox_for(policy: &Policy, policy_dir: &Path) -> Result<Sandbox, String> {
+    let root = policy_dir.join(&policy.sandbox.workspace_root);
+    let sandbox = Sandbox::new(&root, &policy.sandbox.deny_paths)
+        .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
+    let read_roots: Vec<PathBuf> = policy
+        .sandbox
+        .allow_read_roots
+        .iter()
+        .map(|r| match r.starts_with('~') {
+            true => PathBuf::from(r),
+            false => policy_dir.join(r),
+        })
+        .collect();
+    Ok(sandbox.with_read_roots(&read_roots))
+}
+
+/// What a command run beside the proxy needs: the same policy, state folder and
+/// sandbox the proxy of this `tenon.toml` uses.
+pub struct Workspace {
+    pub policy: Policy,
+    pub state: PathBuf,
+    pub sandbox: Sandbox,
+}
+
+impl Workspace {
+    pub fn open(policy_file: &Path) -> Result<Self, String> {
+        let policy = Policy::load(policy_file).map_err(|e| e.to_string())?;
+        let policy_dir = directory(policy_file);
+        Ok(Self {
+            sandbox: sandbox_for(&policy, &policy_dir)?,
+            state: policy_dir.join(".tenon"),
+            policy,
+        })
+    }
 }
 
 pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
@@ -184,19 +224,7 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
         transport::http(&spec).map_err(|e| e.to_string())?
     };
 
-    let root = policy_dir.join(&policy.sandbox.workspace_root);
-    let sandbox = Sandbox::new(&root, &policy.sandbox.deny_paths)
-        .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
-    let read_roots: Vec<PathBuf> = policy
-        .sandbox
-        .allow_read_roots
-        .iter()
-        .map(|r| match r.starts_with('~') {
-            true => PathBuf::from(r),
-            false => policy_dir.join(r),
-        })
-        .collect();
-    let sandbox = sandbox.with_read_roots(&read_roots);
+    let sandbox = sandbox_for(&policy, &policy_dir)?;
     let state = policy_dir.join(".tenon");
     let receipts = keys::load_or_create(&state.join("receipts.key")).and_then(|key| {
         ReceiptLog::open(&state.join("receipts.db"), key).map_err(|e| e.to_string())
@@ -209,6 +237,22 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
             None
         }
     };
+    // Snapshots are of this machine's files, so a remote server has none.
+    let local_files = spec.command.is_some()
+        || spec
+            .url
+            .as_deref()
+            .is_some_and(|u| is_loopback_url(&expand(u)));
+    let recourse = Recourse::open(
+        &policy,
+        &state,
+        &sandbox,
+        receipts.clone(),
+        &spec.name,
+        local_files,
+    )
+    .await
+    .map(Arc::new);
     let options = Options {
         server_name: spec.name.clone(),
         client_id,
@@ -227,8 +271,14 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
         bridge: bridge(&policy, args.bridge.as_deref(), &state).await,
         receipts,
         hold_timeout: Duration::from_secs(policy.proxy.hold_timeout_secs),
+        recourse,
     };
     Ok(Engine::start(options, link))
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
 }
 
 async fn post(link: &mut Link, message: Value) -> Result<(), String> {

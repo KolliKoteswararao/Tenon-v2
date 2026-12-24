@@ -1,5 +1,6 @@
 //! The local live bridge: `GET /health`, `GET /ws`, `POST /decisions/{id}`,
-//! and `/relay/*` for the other proxies of the same workspace.
+//! `GET /history`, `POST /undo`, and `/relay/*` for the other proxies of the
+//! same workspace.
 //!
 //! Only this machine can reach it. A web page can too, so `Host` is checked
 //! against DNS rebinding and any `Origin` must be on the allowlist. Apart from
@@ -30,6 +31,9 @@ use serde_json::{Value, json};
 use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::random_hex;
 use tokio::sync::{broadcast, oneshot};
+
+mod undo;
+pub use undo::Compensation;
 
 const H_AUTH: &str = "x-tenon-auth";
 const H_PROOF: &str = "x-tenon-proof";
@@ -69,6 +73,7 @@ struct Shared {
     secret: RwLock<Option<String>>,
     /// Some proxy of this workspace has read what an outsider wrote. One-way.
     tainted: AtomicBool,
+    undo: undo::UndoState,
 }
 
 #[derive(Clone)]
@@ -174,6 +179,39 @@ async fn prove(
         ));
     }
     Ok(secret)
+}
+
+/// Asks the proxy holding `address` to undo. Its secret is sent only once it
+/// has shown it already holds it. Returns the HTTP status and the body, or
+/// `None` if no proxy of this workspace is listening.
+pub async fn request_undo(
+    address: SocketAddr,
+    token_file: &FilePath,
+    body: &Value,
+) -> std::io::Result<Option<(u16, String)>> {
+    if !address.ip().is_loopback() {
+        return Err(std::io::Error::other("the bridge is only on loopback"));
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .map_err(std::io::Error::other)?;
+    let Ok(secret) = prove(&client, address, token_file).await else {
+        return Ok(None);
+    };
+    let response = client
+        .post(format!("http://{address}/undo"))
+        .bearer_auth(secret)
+        .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .timeout(Duration::from_secs(600))
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(std::io::Error::other)?;
+    let status = response.status().as_u16();
+    let text = response.text().await.map_err(std::io::Error::other)?;
+    Ok(Some((status, text)))
 }
 
 enum RelayError {
@@ -397,17 +435,24 @@ impl Bridge {
         self.shared.tainted.load(Ordering::SeqCst)
     }
 
-    /// Merges the hub's taint into ours. False if the hub did not answer.
-    async fn learn(&self, client: &reqwest::Client, address: SocketAddr) -> bool {
+    /// Merges the hub's taint into ours, and takes up any inverse calls it has
+    /// for our server. False if the hub did not answer.
+    async fn learn(self: &Arc<Self>, client: &reqwest::Client, address: SocketAddr) -> bool {
         let Ok(text) = self
-            .ask(client, address, "/relay/state", &Value::Null, ASK)
+            .ask(
+                client,
+                address,
+                "/relay/state",
+                &self.shared.undo.heartbeat(),
+                ASK,
+            )
             .await
         else {
             return false;
         };
-        let tainted = serde_json::from_str::<Value>(&text)
-            .is_ok_and(|state| state["workspace_tainted"] == true);
-        if tainted {
+        let state: Value = serde_json::from_str(&text).unwrap_or_default();
+        self.run_handed(&state, client, address);
+        if state["workspace_tainted"] == true {
             self.shared.tainted.store(true, Ordering::SeqCst);
         } else if self.shared.tainted.load(Ordering::SeqCst) {
             // A new hub that has not heard yet.
@@ -582,7 +627,8 @@ async fn guard(State(bridge): State<Arc<Bridge>>, request: Request, next: Next) 
     let path = request.uri().path();
     let relay = path.starts_with("/relay/");
     // `/relay/*` is verified against the request body, by its handlers.
-    let needs_bearer = path == "/ws" || path.starts_with("/decisions/");
+    let needs_bearer =
+        matches!(path, "/ws" | "/undo" | "/history") || path.starts_with("/decisions/");
     let origin_ok = origin
         .as_ref()
         .is_none_or(|o| !relay && bridge.shared.origins.contains(o));
@@ -631,7 +677,10 @@ fn router(bridge: Arc<Bridge>) -> Router {
         .route("/relay/events", post(relay_event))
         .route("/relay/holds", post(relay_hold))
         .route("/relay/taint", post(relay_taint))
-        .route("/relay/state", post(relay_state))
+        .route("/relay/state", post(undo::relay_state))
+        .route("/relay/compensated", post(undo::relay_compensated))
+        .route("/undo", post(undo::undo))
+        .route("/history", get(undo::history))
         .layer(middleware::from_fn_with_state(Arc::clone(&bridge), guard))
         .with_state(bridge)
 }
@@ -713,21 +762,6 @@ async fn relay_taint(
         Ok(key) => {
             bridge.shared.tainted.store(true, Ordering::SeqCst);
             signed(key, String::new())
-        }
-        Err(status) => status.into_response(),
-    }
-}
-
-async fn relay_state(
-    State(bridge): State<Arc<Bridge>>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    match verified(&bridge, &uri, &headers, &body) {
-        Ok(key) => {
-            let tainted = bridge.shared.tainted.load(Ordering::SeqCst);
-            signed(key, json!({"workspace_tainted": tainted}).to_string())
         }
         Err(status) => status.into_response(),
     }

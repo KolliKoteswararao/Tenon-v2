@@ -14,19 +14,24 @@ use tenon_protocol::canonical::sha256_hex;
 use tenon_protocol::crypto::random_hex;
 use tenon_protocol::lock::{DriftMode, DriftVerdict, McpLock, Surface};
 use tenon_protocol::now_ms;
-use tenon_protocol::receipt::{Decision, Event, ReceiptSender};
+use tenon_protocol::receipt::{Decision, Event, ReceiptSender, UndoInfo};
 use tenon_protocol::sanitize::sanitize_value;
 use tenon_protocol::store::Scope;
 use tenon_protocol::taint::{TaintBarrier, TaintState, UntrustedCall};
+use tenon_recourse::blast_radius::Footprint;
+use tenon_recourse::lanes::Lane;
+use tenon_recourse::rollback::{Call, Executed};
+use tenon_recourse::wal::{CallInfo, Plan, Prepared, Response};
 use tenon_scanner::tools::Class;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::bridge::{Bridge, HoldOutcome};
+use crate::bridge::{Bridge, Compensation, HoldOutcome};
 use crate::classify::{ToolProfile, profile};
 use crate::mcp;
 use crate::paths::Sandbox;
 use crate::policy::{Mode, Verdict, describe_change, judge_call, may_send, visible};
+use crate::recourse::{Placement, Recourse};
 use crate::rpc;
 use crate::transport::Link;
 
@@ -34,6 +39,8 @@ const DEPTH: usize = 256;
 /// A write gives up if an untrusted response never arrives.
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(120);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server may take to answer an inverse call.
+const COMPENSATE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_PAGES: usize = 100;
 
 pub struct Options {
@@ -51,6 +58,8 @@ pub struct Options {
     pub bridge: Arc<Bridge>,
     pub receipts: Option<ReceiptSender>,
     pub hold_timeout: Duration,
+    /// Lanes, snapshots and limits. `None` leaves calls as the checks decide.
+    pub recourse: Option<Arc<Recourse>>,
 }
 
 #[derive(Default)]
@@ -71,6 +80,8 @@ struct Pending {
     /// The server has been given the request, so an answer can be its answer.
     sent: bool,
     method: String,
+    /// The write-ahead frame the answer completes.
+    frame: Option<Box<Prepared>>,
 }
 
 struct Job {
@@ -158,6 +169,23 @@ impl Engine {
             next_internal: AtomicU64::new(0),
             killed: AtomicBool::new(false),
         });
+
+        // Inverse calls asked for over the bridge, one at a time.
+        if let Some(journal) = shared.options.recourse.as_ref().and_then(|r| r.journal()) {
+            let (inverse, mut asked) = mpsc::channel::<Compensation>(DEPTH);
+            shared
+                .options
+                .bridge
+                .serve_undo(journal.clone(), &shared.options.server_name, inverse);
+            let this = Arc::downgrade(&shared);
+            tokio::spawn(async move {
+                while let Some(request) = asked.recv().await {
+                    let Some(this) = this.upgrade() else { break };
+                    let done = this.compensate(request.call).await;
+                    let _ = request.reply.send(done);
+                }
+            });
+        }
 
         let this = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -248,6 +276,37 @@ impl Shared {
     }
 
     async fn record(&self, tool: Option<&str>, decision: Decision, request: &Value, detail: &str) {
+        self.record_call(tool, decision, request, detail, None)
+            .await;
+    }
+
+    /// [`record`](Self::record) for a tool call that has been placed in a lane.
+    async fn record_call(
+        &self,
+        tool: Option<&str>,
+        decision: Decision,
+        request: &Value,
+        detail: &str,
+        lane: Option<Lane>,
+    ) {
+        self.append_record(tool, decision, request, detail, self.undo_info(lane))
+            .await;
+    }
+
+    fn undo_info(&self, lane: Option<Lane>) -> Option<UndoInfo> {
+        lane.zip(self.options.recourse.as_ref())
+            .map(|(lane, recourse)| recourse.info(lane))
+    }
+
+    async fn append_record(
+        &self,
+        tool: Option<&str>,
+        decision: Decision,
+        request: &Value,
+        detail: &str,
+        undo: Option<UndoInfo>,
+    ) {
+        let lane = undo.as_ref().map(|u| u.lane.clone());
         let mut event = json!({
             "type": "decision",
             "tool": tool,
@@ -255,18 +314,24 @@ impl Shared {
             "reason": detail,
             "mode": self.options.mode,
         });
+        if let Some(lane) = lane {
+            event["lane"] = json!(lane);
+        }
         if let Some(receipts) = &self.options.receipts {
             let receipt = receipts
-                .append(Event {
-                    timestamp_ms: now_ms(),
-                    session_id: self.session_id.clone(),
-                    client_id: self.options.client_id.clone(),
-                    tool: tool.map(str::to_string),
-                    decision,
-                    taint: self.barrier.state(),
-                    request_sha256: sha256_hex(request.to_string().as_bytes()),
-                    detail: detail.to_string(),
-                })
+                .append_with(
+                    Event {
+                        timestamp_ms: now_ms(),
+                        session_id: self.session_id.clone(),
+                        client_id: self.options.client_id.clone(),
+                        tool: tool.map(str::to_string),
+                        decision,
+                        taint: self.barrier.state(),
+                        request_sha256: sha256_hex(request.to_string().as_bytes()),
+                        detail: detail.to_string(),
+                    },
+                    undo,
+                )
                 .await;
             match receipt {
                 Ok(receipt) => event["receipt_hash"] = json!(receipt.hash),
@@ -295,7 +360,19 @@ impl Shared {
     }
 
     async fn refuse(&self, id: &Value, tool: Option<&str>, request: &Value, reason: &str) {
-        self.record(tool, Decision::Block, request, reason).await;
+        self.refuse_call(id, tool, request, reason, None).await;
+    }
+
+    async fn refuse_call(
+        &self,
+        id: &Value,
+        tool: Option<&str>,
+        request: &Value,
+        reason: &str,
+        lane: Option<Lane>,
+    ) {
+        self.record_call(tool, Decision::Block, request, reason, lane)
+            .await;
         self.reply(rpc::error(
             id,
             rpc::BLOCKED,
@@ -552,6 +629,13 @@ impl Shared {
         self.dispatch(id, message).await;
     }
 
+    /// Ties the write-ahead frame to the request whose answer completes it.
+    fn attach(&self, id: &Value, frame: Option<Prepared>) {
+        if let Some(pending) = locked(&self.pending).get_mut(&id.to_string()) {
+            pending.frame = frame.map(Box::new);
+        }
+    }
+
     /// Takes the request id, on the reading task, before any check runs.
     fn reserve(&self, id: &Value, message: &Value, guard: Option<UntrustedCall>, untrusted: bool) {
         let pending = Pending {
@@ -559,6 +643,7 @@ impl Shared {
             untrusted,
             sent: false,
             method: rpc::method(message).unwrap_or_default().to_string(),
+            frame: None,
         };
         locked(&self.pending).insert(id.to_string(), pending);
     }
@@ -670,9 +755,17 @@ impl Shared {
         }
         let ToolProfile { scope, untrusted } = self.profile_of(&catalog, &tool);
         let arguments = &message["params"]["arguments"];
+        let placed = self
+            .options
+            .recourse
+            .as_ref()
+            .and_then(|r| r.lane(&tool, arguments, scope));
         // A "read" that sends a URL somewhere can carry data out, so it queues
-        // with the writes.
-        if scope != Scope::Read || may_send(&tool, arguments, &self.options.egress) {
+        // with the writes, as does anything a person has to be asked about.
+        if scope != Scope::Read
+            || placed.is_some_and(|l| l != Lane::L0)
+            || may_send(&tool, arguments, &self.options.egress)
+        {
             let job = Job {
                 id,
                 message,
@@ -698,7 +791,8 @@ impl Shared {
                 Verdict::Allow => String::new(),
                 Verdict::Block(reason) | Verdict::Hold(reason) if this.enforcing() => {
                     if this.withdraw(&id) {
-                        this.refuse(&id, Some(&tool), &message, &reason).await;
+                        this.refuse_call(&id, Some(&tool), &message, &reason, placed)
+                            .await;
                     }
                     return;
                 }
@@ -706,7 +800,7 @@ impl Shared {
                     format!("audit, would block: {reason}")
                 }
             };
-            this.record(Some(&tool), Decision::Allow, &message, &detail)
+            this.record_call(Some(&tool), Decision::Allow, &message, &detail, placed)
                 .await;
             this.dispatch(id, message).await;
         });
@@ -741,20 +835,59 @@ impl Shared {
             TaintState::Clean => self.barrier.state(),
             tainted => tainted,
         };
-        let mut detail = String::new();
+        let recourse = self.options.recourse.clone();
+        let base = recourse
+            .as_ref()
+            .and_then(|r| r.lane(&job.tool, arguments, job.scope));
+        let mut notes = Vec::new();
+        // The security checks first: a refused call is never snapshotted.
+        let mut hold = None;
         match verdict {
             Verdict::Allow => {}
             Verdict::Block(reason) if self.enforcing() => {
-                self.refuse(&job.id, Some(&job.tool), &job.message, &reason)
+                self.refuse_call(&job.id, Some(&job.tool), &job.message, &reason, base)
                     .await;
                 return;
             }
-            Verdict::Block(reason) => detail = format!("audit, would block: {reason}"),
-            Verdict::Hold(reason) if self.enforcing() => {
-                self.record(Some(&job.tool), Decision::Hold, &job.message, &reason)
+            Verdict::Block(reason) => notes.push(format!("audit, would block: {reason}")),
+            Verdict::Hold(reason) => hold = Some(reason),
+        }
+        // Then the session's limits.
+        let footprint = recourse.as_ref().map(|r| {
+            let sends = may_send(&job.tool, arguments, &self.options.egress);
+            r.footprint(&job.tool, arguments, job.scope, base, sends)
+        });
+        if let Some(reason) = self.over_limit(footprint.as_ref()) {
+            if self.enforcing() {
+                self.refuse_call(&job.id, Some(&job.tool), &job.message, &reason, base)
+                    .await;
+                return;
+            }
+            notes.push(format!("audit, would block: {reason}"));
+        }
+        // Then the lane.
+        let mut lane = base;
+        let mut plan = None;
+        if let Some(base) = base {
+            let placement = self.place(&job.tool, arguments, base, taint).await;
+            lane = Some(placement.lane);
+            plan = placement.plan;
+            if let Some(reason) = placement.block {
+                if self.enforcing() {
+                    self.refuse_call(&job.id, Some(&job.tool), &job.message, &reason, lane)
+                        .await;
+                    return;
+                }
+                notes.push(format!("audit, would block: {reason}"));
+            }
+            hold = hold.or(placement.hold);
+        }
+        match hold {
+            Some(reason) if self.enforcing() => {
+                self.record_call(Some(&job.tool), Decision::Hold, &job.message, &reason, lane)
                     .await;
                 let request_id = random_hex::<16>().unwrap_or_default();
-                let event = json!({
+                let mut event = json!({
                     "type": "hold",
                     "request_id": request_id,
                     "session_id": self.session_id,
@@ -765,6 +898,9 @@ impl Shared {
                     "taint": taint,
                     "timestamp_ms": now_ms(),
                 });
+                if let Some(lane) = lane {
+                    event["lane"] = json!(lane);
+                }
                 let outcome = self
                     .options
                     .bridge
@@ -778,19 +914,24 @@ impl Shared {
                         self.kill("KILLED_BY_USER").await;
                         return;
                     }
-                    HoldOutcome::TimedOut => Some("approval timed out"),
-                    HoldOutcome::NoApprover => {
-                        Some("approval is required and no bridge is running")
-                    }
+                    HoldOutcome::TimedOut => Some("approval timed out".to_string()),
+                    HoldOutcome::NoApprover => Some(match base {
+                        // Say why it was held: an L3 call needs a way to approve it.
+                        Some(Lane::L3) => {
+                            format!("approval is required and no bridge is running ({reason})")
+                        }
+                        _ => "approval is required and no bridge is running".to_string(),
+                    }),
                 };
                 if let Some(refused) = refused {
-                    self.refuse(&job.id, Some(&job.tool), &job.message, refused)
+                    self.refuse_call(&job.id, Some(&job.tool), &job.message, &refused, lane)
                         .await;
                     return;
                 }
-                detail = "approved once".into();
+                notes.push("approved once".into());
             }
-            Verdict::Hold(reason) => detail = format!("audit, would hold: {reason}"),
+            Some(reason) => notes.push(format!("audit, would hold: {reason}")),
+            None => {}
         }
         // A person may have taken minutes to answer: the client can have given
         // up on the call since.
@@ -804,15 +945,203 @@ impl Shared {
                 .is_some_and(|c| c.blocked.contains(&job.tool) || !c.tools.contains_key(&job.tool))
         {
             let reason = "tool changed while the call was waiting";
-            self.refuse(&job.id, Some(&job.tool), &job.message, reason)
+            self.refuse_call(&job.id, Some(&job.tool), &job.message, reason, lane)
                 .await;
             return;
         }
-        self.record(Some(&job.tool), Decision::Allow, &job.message, &detail)
+        let detail = notes.join("; ");
+        // Stored before the server hears of the call.
+        let frame = match self.snapshot(&job, lane, plan, taint, &detail).await {
+            Ok(frame) => frame,
+            Err(reason) if self.enforcing() => {
+                self.refuse_call(&job.id, Some(&job.tool), &job.message, &reason, lane)
+                    .await;
+                return;
+            }
+            Err(reason) => {
+                eprintln!("tenon: audit: {reason}");
+                None
+            }
+        };
+        if frame.is_none() {
+            self.record_call(
+                Some(&job.tool),
+                Decision::Allow,
+                &job.message,
+                &detail,
+                lane,
+            )
             .await;
+        }
+        if let Some((recourse, footprint)) = recourse.as_ref().zip(footprint.as_ref()) {
+            recourse.count(footprint);
+        }
         let guard = self.barrier.begin_untrusted();
-        self.send_tracked(job.id, job.message, Some(guard), job.untrusted)
+        self.reserve(&job.id, &job.message, Some(guard), job.untrusted);
+        self.attach(&job.id, frame);
+        self.dispatch(job.id, job.message).await;
+    }
+
+    fn over_limit(&self, footprint: Option<&Footprint>) -> Option<String> {
+        let recourse = self.options.recourse.as_ref()?;
+        recourse.over_limit(footprint?, &self.session_id)
+    }
+
+    /// The lane's demands, worked out off the async threads.
+    async fn place(
+        self: &Arc<Self>,
+        tool: &str,
+        arguments: &Value,
+        base: Lane,
+        taint: TaintState,
+    ) -> Placement {
+        let this = Arc::clone(self);
+        let (tool, arguments) = (tool.to_string(), arguments.clone());
+        let enforcing = self.enforcing();
+        let placed = tokio::task::spawn_blocking(move || {
+            this.options
+                .recourse
+                .as_ref()
+                .map(|r| r.place(&tool, &arguments, base, taint, enforcing))
+        })
+        .await;
+        match placed {
+            Ok(Some(placement)) => placement,
+            _ => Placement {
+                lane: Lane::L3,
+                plan: None,
+                hold: None,
+                block: Some("the call could not be checked".into()),
+            },
+        }
+    }
+
+    /// Writes the `PENDING` frame and the decision receipt of a reversible
+    /// call. `None` when there is nothing to snapshot.
+    async fn snapshot(
+        &self,
+        job: &Job,
+        lane: Option<Lane>,
+        plan: Option<Plan>,
+        taint: TaintState,
+        detail: &str,
+    ) -> Result<Option<Prepared>, String> {
+        let journal = self.options.recourse.as_ref().and_then(|r| r.journal());
+        let (Some(journal), Some(lane), Some(plan)) = (journal, lane, plan) else {
+            return Ok(None);
+        };
+        let info = CallInfo {
+            session_id: self.session_id.clone(),
+            client_id: self.options.client_id.clone(),
+            server: self.options.server_name.clone(),
+            tool: job.tool.clone(),
+            lane,
+            taint,
+            request_sha256: sha256_hex(job.message.to_string().as_bytes()),
+            detail: detail.to_string(),
+        };
+        let prepared = journal
+            .prepare(info, plan)
+            .await
+            .map_err(|e| format!("could not snapshot before the call: {e}"))?;
+        self.publish(json!({
+            "type": "decision",
+            "tool": job.tool,
+            "decision": Decision::Allow,
+            "reason": detail,
+            "mode": self.options.mode,
+            "lane": lane,
+            "receipt_hash": prepared.receipt_id,
+        }));
+        Ok(Some(prepared))
+    }
+
+    /// Completes a frame with what the server's answer left behind.
+    async fn settle(&self, frame: &Prepared, answer: &Value) {
+        let Some(journal) = self.options.recourse.as_ref().and_then(|r| r.journal()) else {
+            return;
+        };
+        let response = Response {
+            failed: answer.get("error").is_some() || answer["result"]["isError"] == true,
+            result: answer["result"].clone(),
+        };
+        match journal.commit(frame, response).await {
+            Ok(committed) => self.publish(json!({
+                "type": "recourse",
+                "receipt_hash": frame.receipt_id,
+                "status": committed.status,
+                "reversible": committed.reversible,
+            })),
+            // The frame stays `PENDING`, which undo treats with suspicion.
+            Err(error) => eprintln!("tenon: undo log not completed: {error}"),
+        }
+    }
+
+    /// Makes an inverse call a person asked for. Their asking is the approval a
+    /// `HOLD` would seek; a `BLOCK` still stands.
+    async fn compensate(self: &Arc<Self>, call: Call) -> Executed {
+        let failed = |reason: &str| Executed::Failed(reason.to_string());
+        if self.killed.load(Ordering::SeqCst) {
+            return failed("tenon reset this session");
+        }
+        let catalog = match self.catalog() {
+            Some(catalog) => catalog,
+            None => match self.load_catalog().await {
+                Ok(catalog) => catalog,
+                Err(reason) => return Executed::Failed(reason),
+            },
+        };
+        if self.enforcing()
+            && (catalog.blocked.contains(&call.tool) || !catalog.tools.contains_key(&call.tool))
+        {
+            return failed("the inverse tool is not one the server may be asked for");
+        }
+        if tokio::time::timeout(BARRIER_TIMEOUT, self.barrier.wait_until_settled())
+            .await
+            .is_err()
+        {
+            return failed("an untrusted response is still outstanding");
+        }
+        let scope = self.profile_of(&catalog, &call.tool).scope;
+        let verdict = self.judged(&call.tool, call.arguments.clone(), scope).await;
+        if let Verdict::Block(reason) = verdict
+            && self.enforcing()
+        {
+            return Executed::Failed(reason);
+        }
+        let number = self.next_internal.fetch_add(1, Ordering::SeqCst);
+        let id = json!(format!("{}{number}", rpc::INTERNAL_ID));
+        let mut params = json!({"name": call.tool, "arguments": call.arguments});
+        if let Some(meta) = locked(&self.client_meta).clone() {
+            params["_meta"] = meta;
+        }
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        let detail = format!("compensating call for {}", call.receipt_id);
+        // Linked to the call it takes back, so history does not list it as
+        // something the agent did.
+        let undo = self.undo_info(Some(Lane::L2)).map(|undo| UndoInfo {
+            undoes: Some(call.receipt_id.clone()),
+            ..undo
+        });
+        self.append_record(Some(&call.tool), Decision::Allow, &request, &detail, undo)
             .await;
+        let (answer, waiting) = oneshot::channel();
+        locked(&self.internal).insert(id.to_string(), answer);
+        if !self.forward(request).await {
+            return Executed::Unreachable;
+        }
+        let Ok(Ok(reply)) = tokio::time::timeout(COMPENSATE_TIMEOUT, waiting).await else {
+            locked(&self.internal).remove(&id.to_string());
+            return failed("the server did not answer; check it before trying again");
+        };
+        self.taint_if(rpc::carries_injection(&reply)).await;
+        if let Some(error) = reply.get("error") {
+            return Executed::Failed(format!("the server refused: {}", error["message"]));
+        }
+        match reply["result"]["isError"] == true {
+            true => failed("the server reported an error"),
+            false => Executed::Done,
+        }
     }
 
     /// The approved instructions and prompts. `None` when nothing is pinned; a
@@ -902,6 +1231,11 @@ impl Shared {
             };
             // Nothing asked for this, or the client cancelled it.
             let Some(entry) = entry else { return };
+            // Before the barrier is released: the next write must not run until
+            // this one's effect has been recorded.
+            if let Some(frame) = &entry.frame {
+                this.settle(frame, &message).await;
+            }
             let found = entry.untrusted || rpc::carries_injection(&message);
             let before = this.barrier.state();
             match entry.guard {

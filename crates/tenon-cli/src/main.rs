@@ -1,4 +1,7 @@
-//! `tenon`: scan, wrap, proxy, shield, lock, diff, keygen, doctor.
+//! `tenon`: scan, wrap, proxy, shield, lock, diff, keygen, doctor, history,
+//! undo.
+
+mod undo;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -112,6 +115,11 @@ enum Command {
         #[arg(long, default_value = ".tenon/client.key")]
         out: PathBuf,
     },
+    /// Show recent calls: lane, status and what can be undone.
+    History(undo::HistoryArgs),
+    /// Roll back what calls changed, newest first. Exits 1 if anything could
+    /// not be.
+    Undo(undo::UndoArgs),
     /// Check this project's Tenon setup.
     Doctor {
         #[command(flatten)]
@@ -287,6 +295,8 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { files } => Ok(doctor(&files).await),
+        Command::History(args) => undo::history(args).await,
+        Command::Undo(args) => undo::undo(args).await,
     }
 }
 

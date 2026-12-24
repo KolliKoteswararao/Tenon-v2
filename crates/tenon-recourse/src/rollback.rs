@@ -50,7 +50,8 @@ pub struct Call {
     pub arguments: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Executed {
     Done,
     /// No live connection to that server.

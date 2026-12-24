@@ -13,9 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tenon-protocol.workspace = true
 tenon-proxy.workspace = true
+tenon-recourse.workspace = true
 tenon-scanner.workspace = true
 tenon-shield.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

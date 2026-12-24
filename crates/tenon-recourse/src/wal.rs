@@ -668,6 +668,15 @@ fn file_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+/// What keeps one workspace's frames apart from another's in the same database.
+pub fn workspace_id(root: &Path) -> String {
+    let root = root.to_string_lossy();
+    match cfg!(windows) {
+        true => sha256_hex(root.to_lowercase().as_bytes()),
+        false => sha256_hex(root.as_bytes()),
+    }
+}
+
 impl Journal {
     /// Creates the table beside the receipts if it is not there yet.
     pub async fn open(
@@ -679,16 +688,10 @@ impl Journal {
         receipts
             .run(|connection, _| connection.execute_batch(SCHEMA))
             .await??;
-        let root = guard.root().to_string_lossy().into_owned();
-        let root = if cfg!(windows) {
-            root.to_lowercase()
-        } else {
-            root
-        };
         Ok(Self {
             receipts,
             inner: Arc::new(Inner {
-                workspace: sha256_hex(root.as_bytes()),
+                workspace: workspace_id(guard.root()),
                 guard,
                 blobs,
                 retention_ms,

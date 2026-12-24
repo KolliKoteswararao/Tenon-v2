@@ -38,6 +38,7 @@ sha2 = "0.11"
 tempfile = "3"
 tenon-protocol = { path = "crates/tenon-protocol" }
 tenon-proxy = { path = "crates/tenon-proxy" }
+tenon-recourse = { path = "crates/tenon-recourse" }
 tenon-scanner = { path = "crates/tenon-scanner" }
 tenon-shield = { path = "crates/tenon-shield" }
 tokio-tungstenite = "0.30"

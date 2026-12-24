@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tenon_protocol::lock::{DriftMode, ServerPin};
+use tenon_recourse::config::{BlastRadiusSection, CompensatorRule, UndoSection};
+use tenon_recourse::lanes::Lane;
 use tenon_scanner::config::server_pin;
 use tenon_scanner::tools::Class;
 
@@ -45,6 +47,11 @@ pub struct Policy {
     pub egress: EgressSection,
     pub tools: BTreeMap<String, ToolSection>,
     pub servers: BTreeMap<String, ServerSection>,
+    pub undo: UndoSection,
+    /// Tool name to lane, overriding the heuristic.
+    pub lanes: BTreeMap<String, Lane>,
+    pub blast_radius: BlastRadiusSection,
+    pub compensators: Vec<CompensatorRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
