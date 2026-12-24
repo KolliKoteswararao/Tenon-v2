@@ -26,7 +26,7 @@ function Row({ item }: { item: FeedItem }) {
     item.type === "decision" ? item.decision : item.type === "taint" ? "TAINTED" : "DRIFT";
   const facts =
     item.type === "decision"
-      ? [item.mode, item.reason, item.receipt_hash && `receipt ${item.receipt_hash.slice(0, 16)}`]
+      ? [item.mode, item.lane, item.reason, item.receipt_hash && `receipt ${item.receipt_hash.slice(0, 16)}`]
       : item.type === "drift"
         ? [item.reason]
         : ["CLEAN -> TAINTED"];

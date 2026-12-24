@@ -13,6 +13,8 @@ interface Base {
 
 export interface DecisionEvent extends Base {
   type: "decision";
+  /** How reversible the call is, when lanes are on. */
+  lane?: "L0" | "L1" | "L2" | "L3";
   tool: string | null;
   decision: Outcome;
   reason: string;
@@ -25,6 +27,7 @@ export interface HoldEvent extends Base {
   request_id: string;
   tool: string;
   reason: string;
+  lane?: "L0" | "L1" | "L2" | "L3";
   /** The complete arguments and change. Never shortened. */
   diff: string;
 }
@@ -40,7 +43,10 @@ export type GatewayEvent =
   | HoldEvent
   | Resolved
   | (Base & { type: "taint" })
-  | (Base & { type: "drift"; reason: string });
+  | (Base & { type: "drift"; reason: string })
+  /** The undo log changed: a call was committed, or one was undone. */
+  | (Base & { type: "recourse" })
+  | (Base & { type: "undo" });
 
 export interface Session {
   id: string;
@@ -51,21 +57,32 @@ export interface Session {
   lastSeenMs: number;
 }
 
-export type FeedItem = Exclude<GatewayEvent, Resolved | HoldEvent> & { key: number };
+type Listed = Exclude<GatewayEvent, Resolved | HoldEvent | { type: "recourse" } | { type: "undo" }>;
+export type FeedItem = Listed & { key: number };
 
 export interface Gateway {
   feed: FeedItem[];
   holds: HoldEvent[];
   sessions: Session[];
   next: number;
+  /** Goes up whenever the undo log changes, so that it is read again. */
+  ledger: number;
 }
 
-export const EMPTY: Gateway = { feed: [], holds: [], sessions: [], next: 0 };
+export const EMPTY: Gateway = { feed: [], holds: [], sessions: [], next: 0, ledger: 0 };
 
 /** The newest events kept on screen. Signed receipts on disk keep all of them. */
 export const FEED_LIMIT = 300;
 
-const TYPES = new Set(["decision", "taint", "drift", "hold", "hold_resolved"]);
+const TYPES = new Set([
+  "decision",
+  "taint",
+  "drift",
+  "hold",
+  "hold_resolved",
+  "recourse",
+  "undo",
+]);
 
 /** `null` for anything this dashboard does not understand. */
 export function parseEvent(text: string): GatewayEvent | null {
@@ -108,6 +125,9 @@ export function reduce(state: Gateway, event: GatewayEvent): Gateway {
       sessions: touch(state.sessions, event, {}),
     };
   }
+  if (event.type === "recourse" || event.type === "undo") {
+    return { ...state, ledger: state.ledger + 1 };
+  }
   const call = event.type === "decision" && event.tool !== null && event.decision !== "HOLD";
   const reset = event.type === "decision" && event.decision === "RST";
   return {
@@ -116,6 +136,13 @@ export function reduce(state: Gateway, event: GatewayEvent): Gateway {
     sessions: touch(state.sessions, event, { calls: call ? 1 : 0, reset }),
     next: state.next + 1,
   };
+}
+
+/** Why a person is being asked, in words. */
+export function whyHeld(hold: HoldEvent): string {
+  return hold.taint === "TAINTED"
+    ? "This session has read text an outsider could have written, and the agent now wants to make a change. Read the change below before answering: it may be what that text asked for."
+    : "Tenon cannot take this call back, or cannot tell what it changes, so it waits for you. Read the change below before answering.";
 }
 
 /** The same event in words. The engineering facts are shown beside it. */

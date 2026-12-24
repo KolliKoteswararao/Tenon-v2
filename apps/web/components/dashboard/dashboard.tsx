@@ -3,12 +3,13 @@
 import { useState } from "react";
 import { Tabs } from "../tabs";
 import { Alerts } from "./alerts";
+import { History } from "./history";
 import { Inventory } from "./inventory";
 import { Keys } from "./keys";
 import { Live } from "./live";
 import { useGateway, type Link } from "./use-gateway";
 
-type Id = "live" | "inventory" | "keys" | "alerts";
+type Id = "live" | "history" | "inventory" | "keys" | "alerts";
 
 const LINK: Record<Link, [label: string, dot: string]> = {
   looking: ["Looking for a local proxy", "border border-muted"],
@@ -43,6 +44,7 @@ export function Dashboard() {
         onChange={setTab}
         tabs={[
           { id: "live", label: "Live Gateway", count: state.holds.length || undefined },
+          { id: "history", label: "History" },
           { id: "inventory", label: "Shadow MCP" },
           { id: "keys", label: "Keys" },
           { id: "alerts", label: "Alerts" },
@@ -55,6 +57,7 @@ export function Dashboard() {
         className="pt-6"
       >
         {tab === "live" && <Live {...bridge} />}
+        {tab === "history" && <History {...bridge} />}
         <div hidden={tab !== "inventory"}>
           <Inventory seen={servers} />
         </div>

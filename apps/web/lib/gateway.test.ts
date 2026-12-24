@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { EMPTY, explain, FEED_LIMIT, parseEvent, reduce, type GatewayEvent } from "./gateway.ts";
+import { EMPTY, explain, FEED_LIMIT, parseEvent, reduce, whyHeld, type GatewayEvent } from "./gateway.ts";
 
 const base = { session_id: "s1", server: "files", timestamp_ms: 1 };
 const hold: GatewayEvent = {
@@ -59,4 +59,21 @@ test("the feed is capped with unique keys", () => {
 test("audit mode is never described as an ordinary allow", () => {
   const state = reduce(EMPTY, decision({ reason: "audit, would block: x", mode: "audit" }));
   assert.match(explain(state.feed[0]!), /audit mode/);
+});
+
+test("changes to the undo log are counted, not listed", () => {
+  const recourse = parseEvent('{"type":"recourse","session_id":"s1","status":"COMMITTED"}');
+  const undone = parseEvent('{"type":"undo","items":[]}');
+  assert.ok(recourse && undone);
+  const state = reduce(reduce(EMPTY, recourse), undone);
+  assert.equal(state.ledger, 2);
+  assert.equal(state.feed.length, 0);
+  assert.equal(state.sessions.length, 0);
+});
+
+test("a held call says why it waits, tainted or not", () => {
+  assert.match(whyHeld({ ...hold, taint: "TAINTED" }), /an outsider could have written/);
+  const clean = whyHeld({ ...hold, taint: "CLEAN", lane: "L3" });
+  assert.match(clean, /cannot take this call back/);
+  assert.doesNotMatch(clean, /outsider/);
 });

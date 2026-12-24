@@ -1,6 +1,7 @@
 # Tenon threat model
 
-What Tenon defends, how, and where it stops. Read section (e) before relying on it.
+What Tenon defends, how, and where it stops. Read sections (e) and (g) before
+relying on it.
 
 **Adversary assumed:** text an outsider can write (issues, pages, documents, tool
 descriptions) that steers a model; an MCP server that changes its tools after
@@ -153,7 +154,7 @@ it. The check protects against web pages, not against local programs.
 
 **Approvals**
 
-- **A program running as you can answer a `HOLD`.** The bridge on
+- **A program running as you can answer a `HOLD`, or undo.** The bridge on
   `127.0.0.1:8789` requires the per-run secret in `.tenon/bridge.token`, which
   only your user can read, and refuses foreign web origins. Anything running as
   your user can read that file, so an agent with an unrestricted shell outside
@@ -297,3 +298,58 @@ line is what the code does now; the limits above still apply.
 - A stalled or dropped scan stream ends with a readable message.
 - Actions and base images are pinned by digest; CI builds both images.
 
+
+## (g) Undo: what it stores and where it stops
+
+**Order.** Framing and lockfile checks, then the path, secret, control-file and
+egress guards, then the blast-radius limits, then the lane, then the snapshot.
+A refused call is never read, so the undo log cannot be used to copy a protected
+file.
+
+**What is on disk.** `.tenon/receipts.db` holds a write-ahead frame per changed
+file: path, hashes, status, and for an external write its arguments (values
+under secret-looking names redacted) and captured values (kept as they are).
+`.tenon/blobs/` holds **unencrypted copies of file contents** from before each
+change. On Unix the folder is `0700` and each file `0600`; on Windows they
+inherit the workspace's permissions. `.tenon` is on the deny list, so calls
+through the proxy cannot read it. Anything else running as you can.
+
+**Bounds.** A file over `max_snapshot_bytes` (5 MB) is not read into the store:
+the call is held, or refused with `on_limit = "refuse"`. All snapshots together
+stay under `max_blob_bytes` (256 MB). Changes older than `retention_days` (7)
+cannot be undone.
+
+**Restoring is as guarded as writing.** Every path is checked again at undo time:
+inside the workspace, not denied, not a control file, not a symbolic link, and
+still resolving to the place that was snapshotted. So a link swapped in after the
+write refuses the undo, `--force` or not. `--force` overrides only the content
+check. A workspace never reads another's frames, and each undo appends its own
+signed `UNDO` receipt, so a second undo does nothing.
+
+**Where it stops**
+
+- **A narrow race remains.** A local program that swaps a parent folder between
+  the last path check and the write is not caught.
+- **Only files the call names.** A tool that changes other files as a side
+  effect, a server with another working directory, or a shell command is not
+  covered. Shell and unclassified calls are `L3`.
+- **Lanes come from tool names.** A tool that borrows a known name and does
+  something else is snapshotted as if it were honest. `[lanes]` overrides.
+- **An approved `L3` call has no snapshot**, including a file write approved in a
+  tainted session.
+- **Content only.** Restoring keeps the Unix mode and the Windows read-only
+  flag, but not ownership, ACLs, extended attributes or hard links.
+- **External compensators are not atomic.** The inverse call is an ordinary call
+  to someone else's system: it can fail, half succeed, or be too late (the
+  email was read). Tenon makes it once and reports what the server said. Its
+  arguments are built from values the server returned, so a hostile server can
+  aim it elsewhere: read `--dry-run` first. It is not held, because a person
+  asked for it, but a `BLOCK` still applies.
+- **An interrupted call** leaves a `PENDING` frame. Its effect is unknown.
+- **Limits are per session and in memory.** Restarting the proxy starts the
+  blast-radius counters again. In audit mode they stop nothing.
+- **The routes.** `GET /history` and `POST /undo` on `127.0.0.1:8789` need the
+  bridge secret, with the same `Host` and `Origin` checks as approvals. The web
+  app's `/api/bridge/history` and `/api/bridge/undo` take the token from the
+  page, send it only to a listener that proves it holds it, and return 404 in a
+  hosted build.

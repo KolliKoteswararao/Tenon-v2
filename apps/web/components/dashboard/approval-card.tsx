@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
-import type { HoldEvent } from "@/lib/gateway";
+import { whyHeld, type HoldEvent } from "@/lib/gateway";
 import { Code, CopyButton } from "../code";
 import { BRIDGE } from "./use-gateway";
 
@@ -49,10 +49,7 @@ export function ApprovalCard({ hold, token }: { hold: HoldEvent; token: string }
         </h3>
       </header>
       <div className="px-4 py-3 text-sm leading-relaxed">
-        <p>
-          This session has read text an outsider could have written, and the agent now wants to make
-          a change. Read the change below before answering: it may be what that text asked for.
-        </p>
+        <p>{whyHeld(hold)}</p>
         <p className="mt-2 text-muted">
           <strong className="font-medium text-ink">Approve Once</strong> lets this one call through.{" "}
           <strong className="font-medium text-ink">Kill Session (RST)</strong> refuses it and every

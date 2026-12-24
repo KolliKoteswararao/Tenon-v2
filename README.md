@@ -52,6 +52,74 @@ your proxy runs in another folder, set `TENON_BRIDGE_TOKEN_FILE` to its token
 file, or paste the token into the page. Calls are held only with
 `--mode enforce`, after `tenon lock`.
 
+## Undo, lanes and blast radius
+
+Every tool call is put in a lane, after the security checks and before it runs:
+
+| Lane | What it is | What happens |
+|---|---|---|
+| `L0` | A read | Runs. Nothing to undo. |
+| `L1` | A local file write, edit, move or delete | The files are snapshotted first, then it runs. Undoable. |
+| `L2` | An external write with a `[[compensators]]` rule | The inverse call is recorded, then it runs. Undoable. |
+| `L3` | Irreversible, or Tenon cannot tell | `HOLD` for a person. Not undoable. |
+
+In a tainted session `L1` and `L2` become `L3`. Holds happen only in
+`--mode enforce`; the default `audit` mode takes the snapshots and stops nothing.
+
+**Enforce mode now holds more than before.** A write Tenon cannot name is `L3`
+even in a clean session. Declare its lane under `[lanes]`, or set
+`[undo] enabled = false` to turn lanes off.
+
+```powershell
+tenon history
+```
+
+```powershell
+tenon undo --dry-run
+```
+
+```powershell
+tenon undo
+```
+
+`tenon undo` takes `--last N` (default 1), `--receipt <id>` or `--session <id>`,
+and `--force`. It undoes newest first. If a file is not what the agent left, it
+changes nothing and exits 1. The local dashboard's **History** tab does the same,
+one receipt at a time.
+
+All of it lives in `tenon.toml`, and every setting is optional. These are the
+defaults, followed by examples:
+
+```toml
+[undo]
+enabled = true
+max_snapshot_bytes = 5242880   # a larger file cannot be snapshotted
+max_blob_bytes = 268435456     # all snapshots together, in .tenon/blobs
+retention_days = 7
+on_limit = "hold"              # or "refuse", when a snapshot cannot be taken
+
+[blast_radius]                 # per session; the call that would exceed it is refused
+enabled = true
+max_files_modified = 50
+max_deletes = 10
+max_writes = 200
+max_external_calls = 100
+
+[lanes]                        # tool name = "L0" | "L1" | "L2" | "L3"
+run_formatter = "L3"
+
+[[compensators]]
+tool = "create_issue"
+server = "github"              # optional
+inverse_tool = "update_issue"
+capture = { number = "/number", repo = "args:/repo" }  # result, or the call's arguments
+arg_template = { repo = "{repo}", issue_number = "{number}", state = "closed" }
+```
+
+The blast-radius limits are on by default. An inverse call needs a running proxy
+connected to that server; without one, `tenon undo` prints the call for you to
+make and exits 1.
+
 ## Deploy the public site
 
 A hosted site scans repositories and shows the directory, badges and Trust
