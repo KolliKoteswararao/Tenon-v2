@@ -1,5 +1,4 @@
 import { Snippet } from "../code";
-import { UndoDemo } from "./undo-demo";
 
 const QUICKSTART = `tenon scan .         # grade this folder
 tenon lock           # pin every tool
@@ -100,10 +99,9 @@ export function HowItWorks() {
           <Mono>tenon lock</Mono>.
         </p>
 
-        <div className="mt-8 grid items-start gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-          <UndoDemo />
+        <div className="mt-8 grid items-start gap-4 lg:grid-cols-2">
+          <Snippet title="Quickstart" code={QUICKSTART} lang="bash" />
           <div className="min-w-0 space-y-3">
-            <Snippet title="Quickstart" code={QUICKSTART} lang="bash" />
             <p className="text-sm text-muted">
               Undo covers calls that went through the proxy, so run <Mono>tenon wrap</Mono> once
               first. To install from a clone:

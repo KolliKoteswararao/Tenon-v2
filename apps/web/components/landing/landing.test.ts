@@ -3,6 +3,7 @@ import { register } from "node:module";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { LINKS } from "../../lib/nav.ts";
 import { demo, SESSION, START, type DemoEvent } from "../../lib/undo-demo.ts";
 
 register("../../scripts/tsx-hooks.mjs", import.meta.url);
@@ -10,6 +11,7 @@ register("../../scripts/tsx-hooks.mjs", import.meta.url);
 const { HeroPitch } = await import("./hero-pitch.tsx");
 const { HowItWorks } = await import("./how-it-works.tsx");
 const { UndoDemoView } = await import("./undo-demo.tsx");
+const { UndoSection } = await import("./undo-section.tsx");
 const { Faq } = await import("./faq.tsx");
 
 /** The words a reader gets, without the tags. */
@@ -50,6 +52,35 @@ test("how it works separates the hosted scan from four local steps", () => {
   // The default mode stops nothing, and the page has to say so.
   assert.match(words, /audit/);
   assert.match(words, /--mode enforce/);
+  // The preview has its own section; showing it here too would repeat it.
+  assert.doesNotMatch(words, /Interactive preview/);
+});
+
+test("undo has its own section, and the nav link lands on it", () => {
+  const html = renderToStaticMarkup(createElement(UndoSection));
+  const link = LINKS.find((l) => l.label === "Undo");
+  assert.equal(link?.href, "/#undo");
+  assert.match(html, /<section id="undo"/);
+  assert.match(html, /<h2[^>]*>Conflict-safe Undo for agents<\/h2>/);
+  const words = text(html);
+  for (const term of ["What happened", "What’s at stake", "How Tenon undoes it"]) {
+    assert.ok(words.includes(term), term);
+  }
+  assert.match(words, /Interactive preview/);
+  // THREAT_MODEL.md makes no such promise: inverse calls are not atomic.
+  assert.doesNotMatch(words, /ACID/);
+});
+
+test("the flow strip is the local path, with no Shield in it", () => {
+  const html = renderToStaticMarkup(createElement(UndoSection));
+  const strip = /<ol aria-label="A write through the proxy".*?<\/ol>/s.exec(html)?.[0] ?? "";
+  assert.equal(count(strip, /<li/g), 3);
+  const words = text(strip.replace(/<span aria-hidden="true".*?<\/span><\/span>/gs, ""));
+  assert.equal(
+    words.trim(),
+    "agent call proxy saves a pre-write copy in .tenon/blobs (logged in SQLite) MCP server writes the file",
+  );
+  assert.match(text(html), /undo restores that copy \(no Shield involved\)/);
 });
 
 test("the quickstart is three commands, and says what routes calls through the proxy", () => {
@@ -82,6 +113,19 @@ test("a rolled back call shows its undo receipt", () => {
   assert.equal(count(html, />Rolled back</g), 1);
   assert.ok(text(html).includes(SESSION[2]!.undoReceipt));
   assert.ok(!text(html).includes(SESSION[1]!.undoReceipt));
+});
+
+test("a clean rollback shows the hash that matched, a forced one does not", () => {
+  const matched = (html: string) =>
+    [...text(html).matchAll(/SHA-256 matched ([0-9a-f]+)/g)].map((m) => m[1]);
+  const [auth, , deploy] = SESSION;
+  assert.deepEqual(matched(view()), []);
+  assert.deepEqual(matched(view("undo")), [deploy!.afterHash]);
+  assert.deepEqual(matched(view("undo", "undo", "force")), [deploy!.afterHash]);
+  assert.deepEqual(matched(view("undo", "undo", "force", "undo")), [
+    deploy!.afterHash,
+    auth!.afterHash,
+  ]);
 });
 
 test("a hand-edited file shows the SHA-256 conflict and offers force", () => {
@@ -127,6 +171,7 @@ test("a hosted page never names the visitor's proxy", () => {
     render(true),
     renderToStaticMarkup(createElement(HowItWorks)),
     renderToStaticMarkup(createElement(HeroPitch)),
+    renderToStaticMarkup(createElement(UndoSection)),
     view("undo", "undo"),
   ].join("");
   assert.doesNotMatch(everything, /127\.0\.0\.1|8789|\/api\//);

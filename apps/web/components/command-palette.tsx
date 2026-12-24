@@ -3,9 +3,9 @@
 import { Command } from "cmdk";
 import { useRouter } from "next/navigation";
 import { FIXTURE_OWNER, FIXTURES } from "@/lib/config";
+import { LINKS } from "@/lib/nav";
 import { SCENARIOS } from "@/lib/scenarios";
 import { useApp } from "./providers";
-import { LINKS } from "./top-bar";
 
 export function CommandPalette({
   open,

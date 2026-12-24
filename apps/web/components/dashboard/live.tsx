@@ -48,15 +48,31 @@ function Row({ item }: { item: FeedItem }) {
   );
 }
 
-export function Live({ link, state, token, problem, submitToken }: Bridge) {
+export function Live({
+  link,
+  state,
+  token,
+  problem,
+  submitToken,
+  onTryUndo,
+}: Bridge & { onTryUndo: () => void }) {
   if (link === "hosted") {
     return (
-      <LocalOnly>
-        This hosted site cannot see your agent or approve its calls. Run the web app on the machine
-        where the proxy runs (<code className="font-mono">npm run dev</code> in{" "}
-        <code className="font-mono">apps/web</code>) and open{" "}
-        <code className="font-mono">http://127.0.0.1:4311/dashboard</code>.
-      </LocalOnly>
+      <div className="space-y-3">
+        <LocalOnly>
+          This hosted site cannot see your agent or approve its calls. Run the web app on the machine
+          where the proxy runs (<code className="font-mono">npm run dev</code> in{" "}
+          <code className="font-mono">apps/web</code>) and open{" "}
+          <code className="font-mono">http://127.0.0.1:4311/dashboard</code>.
+        </LocalOnly>
+        <button
+          type="button"
+          onClick={onTryUndo}
+          className="rounded bg-ink px-4 py-2 text-sm text-paper"
+        >
+          Try the undo preview
+        </button>
+      </div>
     );
   }
   return (

@@ -58,6 +58,11 @@ function Call({ state, action }: { state: DemoState; action: AgentAction }) {
           </>
         )}
       </p>
+      {undone && !undone.forced && (
+        <p className="col-span-2 font-mono text-xs break-words text-clean">
+          SHA-256 matched {action.afterHash}
+        </p>
+      )}
     </li>
   );
 }

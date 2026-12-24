@@ -9,7 +9,7 @@
     "start": "next start -H 127.0.0.1 -p 4311",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test lib/*.test.ts components/landing/*.test.ts scripts/doctor.test.mjs",
+    "test": "node --experimental-strip-types --test lib/*.test.ts components/landing/*.test.ts components/dashboard/*.test.ts scripts/doctor.test.mjs",
     "doctor": "node scripts/doctor.mjs"
   },
   "dependencies": {

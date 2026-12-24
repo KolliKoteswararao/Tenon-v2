@@ -26,6 +26,11 @@ export function Dashboard() {
   const [tab, setTab] = useState<Id>("live");
   const [label, dot] = LINK[link];
   const servers = [...new Set(state.sessions.map((s) => s.server))];
+  const tryUndo = () => {
+    setTab("history");
+    // The button leaves with its panel, so keep a keyboard user on the tab it opened.
+    document.getElementById("dashboard-tab-history")?.focus();
+  };
   return (
     <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-10 sm:px-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -44,7 +49,7 @@ export function Dashboard() {
         onChange={setTab}
         tabs={[
           { id: "live", label: "Live Gateway", count: state.holds.length || undefined },
-          { id: "history", label: "History" },
+          { id: "history", label: "Undo & History" },
           { id: "inventory", label: "Shadow MCP" },
           { id: "keys", label: "Keys" },
           { id: "alerts", label: "Alerts" },
@@ -56,7 +61,7 @@ export function Dashboard() {
         aria-labelledby={`dashboard-tab-${tab}`}
         className="pt-6"
       >
-        {tab === "live" && <Live {...bridge} />}
+        {tab === "live" && <Live {...bridge} onTryUndo={tryUndo} />}
         {tab === "history" && <History {...bridge} />}
         <div hidden={tab !== "inventory"}>
           <Inventory seen={servers} />

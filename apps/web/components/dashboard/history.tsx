@@ -12,6 +12,7 @@ import {
   type Item,
   type Standing,
 } from "@/lib/history";
+import { UndoDemo } from "../landing/undo-demo";
 import { LocalOnly } from "../local-only";
 import type { Bridge } from "./use-gateway";
 
@@ -160,20 +161,27 @@ export function History({ link, token, state }: Bridge) {
     return () => abort.abort();
   }, [token, state.ledger, state.next, undone]);
 
+  const heading = (
+    <h2 id="history-title" className="font-serif text-2xl">
+      Undo &amp; History
+    </h2>
+  );
   if (link === "hosted") {
     return (
-      <LocalOnly>
-        This hosted site cannot see or undo what your agent changed. Run the web app on the machine
-        where the proxy runs and open{" "}
-        <code className="font-mono">http://127.0.0.1:4311/dashboard</code>.
-      </LocalOnly>
+      <section aria-labelledby="history-title" className="min-w-0 space-y-3">
+        {heading}
+        <LocalOnly>
+          This hosted site cannot see or undo what your agent changed. Run the web app on the machine
+          where the proxy runs and open{" "}
+          <code className="font-mono">http://127.0.0.1:4311/dashboard</code>.
+        </LocalOnly>
+        <UndoDemo />
+      </section>
     );
   }
   return (
     <section aria-labelledby="history-title" className="min-w-0">
-      <h2 id="history-title" className="font-serif text-2xl">
-        History
-      </h2>
+      {heading}
       <p className="mt-2 max-w-prose text-sm text-muted">
         Newest first. Undo restores a file from the snapshot taken before the call, or makes the
         inverse call declared for it.

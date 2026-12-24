@@ -5,15 +5,8 @@ import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { LINKS } from "@/lib/nav";
 import { useApp } from "./providers";
-
-export const LINKS = [
-  { href: "/#how-it-works", label: "How It Works" },
-  { href: "/connect", label: "Connectors" },
-  { href: "/directory", label: "Directory" },
-  { href: "/trust", label: "Trust Center" },
-  { href: "/dashboard", label: "Dashboard" },
-];
 
 const square =
   "grid size-8 place-items-center rounded border border-line hover:border-line-strong hover:bg-surface";
@@ -95,8 +88,13 @@ export function TopBar() {
           </button>
         </div>
       </div>
+      {/* Over the page, not in it: in the flow, closing the menu after a section
+          link was measured left the scroll past the section by the menu's height. */}
       {menu && (
-        <nav aria-label="Mobile" className="border-t border-line px-4 py-2 lg:hidden">
+        <nav
+          aria-label="Mobile"
+          className="absolute inset-x-0 top-full border-y border-line bg-paper px-4 py-2 lg:hidden"
+        >
           {LINKS.map((link) => (
             <Link
               key={link.href}
