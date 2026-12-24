@@ -11,6 +11,7 @@ pub mod quota;
 pub mod receipt;
 pub mod replay;
 pub mod sanitize;
+pub mod state_dir;
 pub mod store;
 pub mod taint;
 

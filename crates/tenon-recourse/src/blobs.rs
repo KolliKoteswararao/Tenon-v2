@@ -173,7 +173,7 @@ impl BlobStore {
     }
 
     fn create_dir(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        tenon_protocol::state_dir::create_all(&self.dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

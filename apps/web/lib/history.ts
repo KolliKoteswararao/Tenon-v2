@@ -22,6 +22,13 @@ export const LANES: Record<Entry["lane"], string> = {
   L3: "Irreversible or unclassified",
 };
 
+/** The lane in words. A snapshot on an `L3` entry means taint put it there. */
+export function laneName(entry: Entry): string {
+  if (entry.lane !== "L3") return LANES[entry.lane];
+  if (entry.decision === "HOLD") return "Needs approval";
+  return entry.status === null ? LANES.L3 : "File change in a tainted session";
+}
+
 export type Standing =
   | "Reversible"
   | "Rolled Back"
@@ -58,7 +65,8 @@ export function describe(entry: Entry): string {
   if (entry.lane === "L2") {
     return `${tool} wrote to an outside system. Undo makes the inverse call declared in tenon.toml.`;
   }
-  if (entry.lane === "L1" && target) {
+  // Only a snapshotted call names a target, whichever lane it ended in.
+  if (target) {
     return `${tool} ${/delete|remove|unlink/.test(tool) ? "deleted" : "changed"} ${target}.`;
   }
   return `${tool} ran. Tenon has no way to take it back.`;

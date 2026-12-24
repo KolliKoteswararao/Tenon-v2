@@ -312,7 +312,10 @@ under secret-looking names redacted) and captured values (kept as they are).
 `.tenon/blobs/` holds **unencrypted copies of file contents** from before each
 change. On Unix the folder is `0700` and each file `0600`; on Windows they
 inherit the workspace's permissions. `.tenon` is on the deny list, so calls
-through the proxy cannot read it. Anything else running as you can.
+through the proxy cannot read it. Anything else running as you can. Tenon puts a
+`.gitignore` of `*` in the folder when it creates keys, the bridge token or
+snapshots there, unless one exists, so `git add` does not pick them up. It does
+not untrack files already committed, and `git add -f` still adds them.
 
 **Bounds.** A file over `max_snapshot_bytes` (5 MB) is not read into the store:
 the call is held, or refused with `on_limit = "refuse"`. All snapshots together
@@ -335,8 +338,10 @@ signed `UNDO` receipt, so a second undo does nothing.
   covered. Shell and unclassified calls are `L3`.
 - **Lanes come from tool names.** A tool that borrows a known name and does
   something else is snapshotted as if it were honest. `[lanes]` overrides.
-- **An approved `L3` call has no snapshot**, including a file write approved in a
-  tainted session.
+- **An approved `L3` call has no snapshot**, with one exception: a file write
+  that taint alone escalated is snapshotted after the approval, as the files are
+  at that moment, and through the same path checks. An external write approved in
+  a tainted session records no inverse call.
 - **Content only.** Restoring keeps the Unix mode and the Windows read-only
   flag, but not ownership, ACLs, extended attributes or hard links.
 - **External compensators are not atomic.** The inverse call is an ordinary call

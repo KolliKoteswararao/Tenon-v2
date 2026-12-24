@@ -15,7 +15,7 @@ pub fn load(path: &Path) -> Result<Keypair, String> {
 pub fn create(path: &Path) -> Result<Keypair, String> {
     let failed = |e: std::io::Error| format!("could not write key {}: {e}", path.display());
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(failed)?;
+        tenon_protocol::state_dir::create_all(parent).map_err(failed)?;
     }
     let keypair = Keypair::generate().map_err(|e| e.to_string())?;
     let mut options = std::fs::OpenOptions::new();

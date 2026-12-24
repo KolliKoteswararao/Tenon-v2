@@ -136,7 +136,7 @@ fn owner_only(_: &FilePath) -> std::io::Result<()> {
 /// A fresh secret, in a new file only its owner can read.
 fn write_secret(path: &FilePath) -> std::io::Result<String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tenon_protocol::state_dir::create_all(parent)?;
     }
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),

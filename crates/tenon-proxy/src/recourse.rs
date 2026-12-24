@@ -93,6 +93,8 @@ pub struct Placement {
     pub hold: Option<String>,
     /// Why it must not run.
     pub block: Option<String>,
+    /// It should have had a way back and cannot: the person asked must hear it.
+    pub irreversible: bool,
 }
 
 /// One session's lanes, snapshots and limits.
@@ -243,8 +245,9 @@ impl Recourse {
 
     /// Places a call that passed the security checks. Reads the filesystem.
     ///
-    /// `enforcing` matters for taint: in audit mode an escalated call still
-    /// runs on its own, so it is still snapshotted.
+    /// A file write that taint alone turned into `L3` keeps its snapshot plan,
+    /// taken once a person lets it through. An escalated external write keeps
+    /// its plan only in audit mode, where it runs without being asked about.
     pub fn place(
         &self,
         tool: &str,
@@ -259,13 +262,14 @@ impl Recourse {
             plan: None,
             hold: None,
             block: None,
+            irreversible: false,
         };
         if lane == Lane::L3 {
             placement.hold = Some(match base {
                 Lane::L3 => "L3: irreversible or unclassified side effect".into(),
-                _ => format!("L3: a {} call in a tainted session", base.as_str()),
+                _ => format!("L3: an {} call in a tainted session", base.as_str()),
             });
-            if enforcing {
+            if enforcing && base != Lane::L1 {
                 return placement;
             }
         }
@@ -285,6 +289,7 @@ impl Recourse {
     fn irreversible(&self, placement: &mut Placement, why: &str) {
         placement.lane = Lane::L3;
         placement.plan = None;
+        placement.irreversible = true;
         let why = format!("L3: this change cannot be undone: {why}");
         match self.on_limit {
             OnLimit::Hold => placement.hold = Some(why),

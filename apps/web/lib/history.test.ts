@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canUndo, describe, standing, verdict, type Entry } from "./history.ts";
+import { canUndo, describe, laneName, standing, verdict, type Entry } from "./history.ts";
 
 const entry = (change: Partial<Entry>): Entry => ({
   receipt_id: "ab".repeat(32),
@@ -45,6 +45,18 @@ test("an entry is put into words", () => {
   assert.match(describe(entry({ lane: "L2", target: null })), /inverse call/);
   assert.match(describe(entry({ status: null, decision: "BLOCK" })), /never reached the server/);
   assert.match(describe(entry({ status: null, lane: "L0", reversible: false })), /only read/);
+});
+
+test("an approved tainted write reads as a change that can be put back", () => {
+  const approved = entry({ lane: "L3" });
+  assert.match(describe(approved), /write_file changed notes\.txt/);
+  assert.equal(laneName(approved), "File change in a tainted session");
+  // The row for the hold itself: the answer may yet make it reversible.
+  const waiting = entry({ lane: "L3", decision: "HOLD", status: null, reversible: false });
+  assert.equal(laneName(waiting), "Needs approval");
+  const unknown = entry({ lane: "L3", status: null, target: null, reversible: false });
+  assert.match(describe(unknown), /no way to take it back/);
+  assert.equal(laneName(unknown), "Irreversible or unclassified");
 });
 
 const item = (outcome: string, detail = "") => ({

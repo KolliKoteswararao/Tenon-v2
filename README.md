@@ -63,8 +63,11 @@ Every tool call is put in a lane, after the security checks and before it runs:
 | `L2` | An external write with a `[[compensators]]` rule | The inverse call is recorded, then it runs. Undoable. |
 | `L3` | Irreversible, or Tenon cannot tell | `HOLD` for a person. Not undoable. |
 
-In a tainted session `L1` and `L2` become `L3`. Holds happen only in
-`--mode enforce`; the default `audit` mode takes the snapshots and stops nothing.
+In a tainted session `L1` and `L2` become `L3`. A file write held for that
+reason alone is still snapshotted once you approve it, so you can undo it. An
+approved external write, and a call that was `L3` to begin with, cannot be
+undone. Holds happen only in `--mode enforce`; the default `audit` mode takes the
+snapshots and stops nothing.
 
 **Enforce mode now holds more than before.** A write Tenon cannot name is `L3`
 even in a clean session. Declare its lane under `[lanes]`, or set

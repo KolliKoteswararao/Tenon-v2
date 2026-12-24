@@ -580,3 +580,12 @@ async fn a_compensator_runs_the_inverse_call_once() {
         ("mock", "close_issue")
     );
 }
+
+#[test]
+fn the_first_snapshot_keeps_the_state_folder_out_of_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(dir.path().join(".tenon").join("blobs"), 1024, 4096);
+    store.put(b"secret", &BTreeSet::new()).unwrap();
+    let ignore = dir.path().join(".tenon").join(".gitignore");
+    assert_eq!(std::fs::read_to_string(ignore).unwrap(), "*\n");
+}

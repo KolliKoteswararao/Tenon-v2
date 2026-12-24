@@ -237,7 +237,7 @@ impl Shield {
             config.guard.scopes.clone()
         };
         if let Some(parent) = config.receipts.parent() {
-            std::fs::create_dir_all(parent).map_err(config_error)?;
+            tenon_protocol::state_dir::create_all(parent).map_err(config_error)?;
         }
         let receipt_key = Keypair::from_secret_hex(&keypair.secret_hex()).map_err(config_error)?;
         let receipts = ReceiptLog::open(&config.receipts, receipt_key).map_err(config_error)?;

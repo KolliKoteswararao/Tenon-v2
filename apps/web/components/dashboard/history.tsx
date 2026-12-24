@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import {
   canUndo,
   describe,
-  LANES,
+  laneName,
   standing,
   verdict,
   type Entry,
@@ -64,7 +64,7 @@ function Row({ entry, token, changed }: { entry: Entry; token: string; changed: 
   return (
     <li className="grid min-w-0 gap-x-4 gap-y-2 px-4 py-3 sm:grid-cols-[3rem_minmax(0,1fr)_auto]">
       <span
-        title={LANES[entry.lane]}
+        title={laneName(entry)}
         className={`w-fit self-start rounded-sm border px-1.5 font-mono text-xs ${LANE_TONE[entry.lane]}`}
       >
         {entry.lane}
@@ -72,7 +72,7 @@ function Row({ entry, token, changed }: { entry: Entry; token: string; changed: 
       <div className="min-w-0">
         <p className="text-sm break-words">{describe(entry)}</p>
         <p className="mt-0.5 font-mono text-xs break-words text-muted">
-          {entry.server} · {LANES[entry.lane].toLowerCase()} · session{" "}
+          {entry.server} · {laneName(entry).toLowerCase()} · session{" "}
           {entry.session_id.slice(0, 8)} · receipt {entry.receipt_id.slice(0, 16)} ·{" "}
           <time className="whitespace-nowrap">
             {new Date(entry.timestamp_ms).toLocaleTimeString()}

@@ -880,7 +880,12 @@ impl Shared {
                 }
                 notes.push(format!("audit, would block: {reason}"));
             }
-            hold = hold.or(placement.hold);
+            hold = match (hold, placement.hold) {
+                (Some(verdict), Some(why)) if placement.irreversible => {
+                    Some(format!("{verdict}; {why}"))
+                }
+                (verdict, why) => verdict.or(why),
+            };
         }
         match hold {
             Some(reason) if self.enforcing() => {
@@ -1012,6 +1017,7 @@ impl Shared {
                 plan: None,
                 hold: None,
                 block: Some("the call could not be checked".into()),
+                irreversible: false,
             },
         }
     }
