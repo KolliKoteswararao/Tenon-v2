@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { lookupScan, streamScan, WorkerError, type ScanProgress } from "@/lib/api";
 import { FIXTURE_OWNER, HOSTED } from "@/lib/config";
-import { accessHint, publicOnly } from "@/lib/connect-copy";
+import { publicOnly, scanFailure } from "@/lib/connect-copy";
 import { parseGitHubRepo } from "@/lib/parse-github-repo";
 import type { ScanPayload } from "@/lib/types";
 import { Findings } from "./dossier/findings";
@@ -13,6 +13,7 @@ import { InstrumentStrip } from "./dossier/instrument-strip";
 import { LockPolicy } from "./dossier/lock-policy";
 import { OwaspMatrix } from "./dossier/owasp-matrix";
 import { Trifecta } from "./dossier/trifecta";
+import { InstallLink } from "./install-link";
 import { Tabs } from "./tabs";
 import { useWorkerHealth } from "./use-worker-health";
 
@@ -21,26 +22,6 @@ interface Failure {
   message: string;
   /** Set when the worker said what went wrong, which is what a hint needs. */
   error: WorkerError | null;
-}
-
-/** What to do about each error. The worker's own message is always shown. */
-function hintFor(error: WorkerError, onlyPublic: boolean): string | null {
-  const local = "or clone the repository and run tenon scan . on your machine";
-  switch (error.code) {
-    case "github_not_found":
-    case "github_forbidden":
-      return accessHint(error.code, onlyPublic);
-    case "github_rate_limited": {
-      const when = error.resetEpochS
-        ? `The limit resets at ${new Date(error.resetEpochS * 1000).toLocaleTimeString()}. `
-        : "";
-      return `${when}A GITHUB_TOKEN on the worker raises the limit, ${local}.`;
-    }
-    case "github_bad_token":
-      return "GitHub rejected the worker's GITHUB_TOKEN. Replace it and restart tenon-worker.";
-    default:
-      return null;
-  }
 }
 
 function failureOf(cause: unknown): Failure {
@@ -55,7 +36,7 @@ function failureOf(cause: unknown): Failure {
 }
 
 const STAGES = [
-  ["connect", "Contacting the worker"],
+  ["connect", "Contacting the scanner"],
   ["listing", "Listing files"],
   ["downloading", "Downloading"],
   ["scanning", "Running rules"],
@@ -165,6 +146,13 @@ function Dossier({ scan }: { scan: ScanPayload }) {
           {tab === "lock" && <LockPolicy scan={scan} />}
         </div>
       </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line-strong bg-surface p-4">
+        <p className="max-w-prose text-sm text-muted">
+          A scan only reads code. The local proxy works while your agent runs: it keeps undo copies,
+          and in enforce mode it blocks or holds calls.
+        </p>
+        <InstallLink />
+      </div>
     </div>
   );
 }
@@ -207,11 +195,16 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
   const again = () => setAttempt((n) => n + 1);
   const state = failure ? "error" : result ? "done" : "scanning";
   const { health, error: unreachable } = useWorkerHealth(Boolean(failure?.error));
+  const shown = failure?.error
+    ? scanFailure(failure.error, {
+        name: `${owner}/${repo}`,
+        ref: gitRef,
+        hosted: HOSTED,
+        onlyPublic: publicOnly(health, HOSTED),
+      })
+    : null;
   // Held until the mode is known, so the wrong advice never shows first.
-  const hint =
-    failure?.error && (HOSTED || health || unreachable)
-      ? hintFor(failure.error, publicOnly(health, HOSTED))
-      : null;
+  const hint = HOSTED || health || unreachable ? shown?.hint : null;
 
   return (
     <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-8 sm:px-6">
@@ -224,7 +217,7 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
             {owner}/{repo}
             {gitRef && <span className="text-muted"> at {gitRef}</span>}
           </h1>
-          {sample && <p className="mt-1 text-sm text-muted">A sample built into the worker.</p>}
+          {sample && <p className="mt-1 text-sm text-muted">A built-in sample, not a real project.</p>}
         </div>
         {result && !sample && (
           <button
@@ -249,7 +242,7 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
           {failure && (
             <div role="alert" className="rounded-md border border-block bg-surface p-4">
               <p className="font-mono text-xs text-block-text">{failure.code}</p>
-              <p className="mt-1 text-sm break-words">{failure.message}</p>
+              <p className="mt-1 text-sm break-words">{shown?.message ?? failure.message}</p>
               {hint && (
                 <p className="mt-2 max-w-prose text-sm break-words text-muted">{hint}</p>
               )}

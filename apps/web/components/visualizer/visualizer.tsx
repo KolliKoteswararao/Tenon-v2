@@ -79,14 +79,14 @@ export function Visualizer() {
   };
 
   return (
-    <section ref={section} id="attacks" className="border-b border-line">
+    <section ref={section} id="attacks">
       <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 sm:py-20">
         <h2 className="max-w-3xl font-serif text-4xl leading-tight sm:text-5xl">
-          Watch four attacks meet the wire
+          Watch four attacks get stopped
         </h2>
         <p className="mt-3 max-w-2xl text-muted">
-          Each one runs on your tenon-worker through the same Rust state machine the proxy and shield
-          use. The headers, hashes and receipts below are what it produced.
+          Each one replays live, in enforce mode, through the same Rust state machine the proxy and
+          shield use. The headers, hashes and receipts below are what it produced.
         </p>
 
         <div role="group" aria-label="Attack scenarios" className="mt-8 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
@@ -197,7 +197,7 @@ export function Visualizer() {
                 </li>
               ))}
               {!scenario && busy && (
-                <li className="text-sm text-muted">Running the attack on the worker…</li>
+                <li className="text-sm text-muted">Running the attack…</li>
               )}
             </ol>
           </div>

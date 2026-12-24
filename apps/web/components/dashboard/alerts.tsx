@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { HOSTED } from "@/lib/config";
 import { isWebhookUrl, payload, SAMPLE_ALERT, type Service } from "@/lib/webhook";
 import { Snippet } from "../code";
 import { Field, input } from "../connect/field";
@@ -34,6 +35,54 @@ export function Alerts() {
     setSending(false);
   };
 
+  const picker = (
+    <fieldset className="flex gap-4 text-sm">
+      <legend className="sr-only">Service</legend>
+      {(["slack", "discord"] as const).map((id) => (
+        <label key={id} className="flex items-center gap-2">
+          <input
+            type="radio"
+            name="service"
+            checked={service === id}
+            onChange={() => {
+              setService(id);
+              setResult(null);
+            }}
+          />
+          {id === "slack" ? "Slack" : "Discord"}
+        </label>
+      ))}
+    </fieldset>
+  );
+  const preview = (
+    <div className="min-w-0">
+      <Snippet
+        title="Payload"
+        lang="json"
+        code={JSON.stringify(payload(service, SAMPLE_ALERT, true), null, 2)}
+      />
+    </div>
+  );
+
+  // The test route refuses every caller that is not on this machine, so a
+  // hosted page does not ask for a webhook it could only throw away.
+  if (HOSTED) {
+    return (
+      <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+        <div className="min-w-0 space-y-3">
+          <p className="max-w-prose text-sm">
+            Test alerts work only in the web app on your own machine.
+          </p>
+          <p className="max-w-prose text-sm text-muted">
+            Tenon does not send alerts on its own yet. A test would send this body.
+          </p>
+          {picker}
+        </div>
+        {preview}
+      </div>
+    );
+  }
+
   return (
     <div className="grid min-w-0 gap-6 lg:grid-cols-2">
       <form onSubmit={send} className="min-w-0 space-y-3">
@@ -41,23 +90,7 @@ export function Alerts() {
           Check that an incoming webhook reaches your channel and see the exact body Tenon sends.
           Tenon does not send alerts on its own yet.
         </p>
-        <fieldset className="flex gap-4 text-sm">
-          <legend className="sr-only">Service</legend>
-          {(["slack", "discord"] as const).map((id) => (
-            <label key={id} className="flex items-center gap-2">
-              <input
-                type="radio"
-                name="service"
-                checked={service === id}
-                onChange={() => {
-                  setService(id);
-                  setResult(null);
-                }}
-              />
-              {id === "slack" ? "Slack" : "Discord"}
-            </label>
-          ))}
-        </fieldset>
+        {picker}
         <Field
           label="Incoming webhook URL"
           hint={
@@ -90,13 +123,7 @@ export function Alerts() {
           </p>
         )}
       </form>
-      <div className="min-w-0">
-        <Snippet
-          title="Payload"
-          lang="json"
-          code={JSON.stringify(payload(service, SAMPLE_ALERT, true), null, 2)}
-        />
-      </div>
+      {preview}
     </div>
   );
 }

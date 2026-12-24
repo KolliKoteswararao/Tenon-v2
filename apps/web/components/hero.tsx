@@ -3,7 +3,7 @@
 import { motion } from "motion/react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { FIXTURE_OWNER, FIXTURES } from "@/lib/config";
+import { FIXTURE_OWNER, FIXTURES, HOSTED } from "@/lib/config";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { ConfigInput, ConfigResults, useConfigAudit } from "./config-analyzer";
 import { HeroPitch } from "./landing/hero-pitch";
@@ -57,6 +57,9 @@ function RepoInput() {
         <p id="repo-error" role="alert" className="mt-2 text-sm text-block-text">
           {error}
         </p>
+      )}
+      {HOSTED && (
+        <p className="mt-2 text-xs text-muted">Results are public and listed in the Directory.</p>
       )}
       <p className="mt-3 text-xs text-muted">Or try a bundled sample:</p>
       <div className="mt-1.5 flex flex-wrap gap-2">

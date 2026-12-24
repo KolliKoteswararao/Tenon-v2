@@ -18,7 +18,7 @@ export const SCENARIOS: readonly ScenarioCopy[] = [
     stake:
       "The model treats tool descriptions as instructions, so one edited sentence can redirect what it does with your files.",
     stops:
-      "The proxy compares a hash of every live tool with the approved one and resets the session on any difference.",
+      "In enforce mode the proxy blocks any tool that changed since you approved it. In strict mode, as here, it resets the session.",
   },
   {
     id: "poisoned_issue",

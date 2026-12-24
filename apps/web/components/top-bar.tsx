@@ -55,7 +55,7 @@ export function TopBar() {
           <button
             type="button"
             onClick={openConnect}
-            className="flex h-8 items-center gap-2 rounded bg-ink px-3 text-sm whitespace-nowrap text-paper hover:opacity-90"
+            className="flex h-8 items-center gap-2 rounded border border-line-strong px-3 text-sm whitespace-nowrap hover:border-ink hover:bg-surface"
           >
             {account ? (
               <>
@@ -72,7 +72,7 @@ export function TopBar() {
               <>
                 <FolderGit2 size={15} strokeWidth={1.5} />
                 <span>
-                  Connect<span className="hidden sm:inline"> GitHub</span>
+                  List<span className="hidden sm:inline"> my</span> repos
                 </span>
               </>
             )}

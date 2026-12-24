@@ -12,6 +12,7 @@ import {
   type Mode,
   type ShieldForm,
 } from "@/lib/generators";
+import { REPO_GIT } from "@/lib/nav";
 import { Snippet } from "../code";
 import { Field, input } from "./field";
 
@@ -116,11 +117,14 @@ export function ShieldConnector({
                 className={input}
               />
             </Field>
-            <Field label="Git URL of your Tenon source" hint="Docker builds the shield from it.">
+            <Field
+              label="Tenon source (change only if you forked it)"
+              hint="Docker builds the shield from it."
+            >
               <input
                 value={source}
                 onChange={(e) => onSource(e.target.value)}
-                placeholder="https://github.com/your-org/tenon.git"
+                placeholder={REPO_GIT}
                 spellCheck={false}
                 className={input}
               />

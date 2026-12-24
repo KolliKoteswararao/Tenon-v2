@@ -1,8 +1,10 @@
+import { REPO } from "@/lib/nav";
 import { Snippet } from "../code";
 
-const QUICKSTART = `tenon scan .         # grade this folder
-tenon lock           # pin every tool
-tenon undo --last 1  # take one back`;
+const QUICKSTART = `cargo install --locked --git ${REPO} tenon-cli
+tenon wrap    # send your MCP calls through Tenon
+tenon lock    # record the tools you approve
+tenon undo    # put back the last change`;
 
 const Mono = ({ children }: { children: React.ReactNode }) => (
   <code className="font-mono text-[0.85em] break-words text-ink">{children}</code>
@@ -26,7 +28,8 @@ const STEPS: { title: string; body: React.ReactNode }[] = [
       <>
         Reads (<Mono>L0</Mono>) and local file writes (<Mono>L1</Mono>) run quietly. External
         writes with a declared inverse are <Mono>L2</Mono>. Anything irreversible or unrecognised
-        (<Mono>L3</Mono>), and any write in a tainted session, waits on <Mono>HOLD</Mono>.
+        (<Mono>L3</Mono>), and any write after the agent has read outside text (tainted), pauses
+        until you approve it (<Mono>HOLD</Mono>).
       </>
     ),
   },
@@ -78,6 +81,12 @@ export function HowItWorks() {
           </div>
         </div>
 
+        <p className="mt-3 rounded-md border border-tainted px-4 py-3 text-sm">
+          Out of the box Tenon only records and keeps copies. Blocking and approvals need enforce
+          mode: to leave the default <Mono>audit</Mono> mode, run{" "}
+          <Mono>tenon wrap --mode enforce</Mono>, then <Mono>tenon lock</Mono>.
+        </p>
+
         <ol
           aria-label="Runtime pipeline"
           className="mt-3 grid gap-px overflow-hidden rounded-md border border-line bg-line sm:grid-cols-2 xl:grid-cols-4"
@@ -93,21 +102,21 @@ export function HowItWorks() {
           ))}
         </ol>
 
-        <p className="mt-3 rounded-md border border-tainted px-4 py-3 text-sm">
-          The default is <Mono>audit</Mono> mode: Tenon snapshots and records, and blocks or holds
-          nothing. To turn the gates on, run <Mono>tenon wrap --mode enforce</Mono>, then{" "}
-          <Mono>tenon lock</Mono>.
-        </p>
-
-        <div className="mt-8 grid items-start gap-4 lg:grid-cols-2">
-          <Snippet title="Quickstart" code={QUICKSTART} lang="bash" />
-          <div className="min-w-0 space-y-3">
-            <p className="text-sm text-muted">
-              Undo covers calls that went through the proxy, so run <Mono>tenon wrap</Mono> once
-              first. To install from a clone:
+        {/* The code gets the wider column, so the install line shows whole. */}
+        <div
+          id="install"
+          className="mt-8 grid scroll-mt-18 items-start gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,2fr)]"
+        >
+          <Snippet title="Install and first run" code={QUICKSTART} lang="bash" />
+          <div className="min-w-0 space-y-3 text-sm text-muted">
+            <p>
+              Needs Rust 1.89+ and a C toolchain. Run the commands in the project that holds your{" "}
+              <Mono>.mcp.json</Mono>. For Cursor, add <Mono>--config .cursor/mcp.json</Mono> to{" "}
+              <Mono>wrap</Mono> and <Mono>lock</Mono>.
             </p>
-            <p className="text-sm">
-              <Mono>cargo install --locked --path crates/tenon-cli</Mono>
+            <p>
+              Undo covers calls that went through the proxy, so run <Mono>tenon wrap</Mono> before
+              your agent starts work.
             </p>
           </div>
         </div>

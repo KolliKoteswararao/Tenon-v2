@@ -1,6 +1,8 @@
 // The files the connectors hand out. Pure functions of the form values, so each
 // preview is exactly what gets downloaded.
 
+import { REPO_GIT } from "./nav.ts";
+
 export type Dialect = "postgres" | "mysql" | "sqlite";
 export type Mode = "audit" | "enforce";
 
@@ -111,7 +113,7 @@ docker compose up --build -d
 }
 
 export function composeYaml(source: string): string {
-  const context = source.trim() || "<git URL of your Tenon repository>";
+  const context = source.trim() || REPO_GIT;
   return `# The MCP server behind the shield must not publish a port of its own:
 # 8790 is the only way in.
 services:
@@ -156,7 +158,7 @@ deny_paths = [".env", ".ssh", ".aws", ".bashrc", ".zshrc", ".git/hooks"]
 }
 
 export function workflowYaml(source: string): string {
-  const url = source.trim() || "<git URL of your Tenon repository>";
+  const url = source.trim() || REPO_GIT;
   return `name: Tenon
 on: [push, pull_request]
 

@@ -60,7 +60,7 @@ export function CommandPalette({
           ))}
         </Command.Group>
         <Command.Group heading="Preferences">
-          <Command.Item onSelect={then(app.openConnect)}>Connect GitHub</Command.Item>
+          <Command.Item onSelect={then(app.openConnect)}>List my repos</Command.Item>
           <Command.Item onSelect={then(app.toggleTheme)}>Switch light or dark theme</Command.Item>
         </Command.Group>
       </Command.List>

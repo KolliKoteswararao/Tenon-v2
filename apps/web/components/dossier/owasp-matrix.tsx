@@ -1,7 +1,7 @@
 import type { Matrix, TileStatus } from "@/lib/types";
 
 const TILE: Record<TileStatus, { box: string; word: string; text: string; led: string }> = {
-  PASSING: { box: "border-line bg-surface", word: "Passing", text: "text-clean", led: "bg-clean" },
+  PASSING: { box: "border-line bg-surface", word: "No findings", text: "text-clean", led: "bg-clean" },
   WARNING: {
     box: "border-tainted bg-surface",
     word: "Warning",
@@ -28,7 +28,7 @@ export function OwaspMatrix({
   onSelect?: (id: string | null) => void;
 }) {
   const counts = [
-    ["Passing", matrix.passing, "text-clean"],
+    ["No findings", matrix.passing, "text-clean"],
     ["Warnings", matrix.warnings, "text-tainted"],
     ["Failing", matrix.failing, "text-block-text"],
     ["Runtime Only", matrix.runtime_only, "text-muted"],

@@ -4,6 +4,7 @@ import { Download } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { analyzeConfig } from "@/lib/api";
+import { HOSTED } from "@/lib/config";
 import { download } from "@/lib/download";
 import type { ConfigAudit } from "@/lib/types";
 import { Snippet } from "./code";
@@ -112,7 +113,11 @@ export function ConfigInput({ state }: { state: State }) {
             }}
           />
         </label>
-        <span className="text-xs text-muted">Sent to your worker only. Nothing is stored.</span>
+        <span className="text-xs text-muted">
+          {HOSTED
+            ? "Sent to Tenon’s scan server and not stored. Remove secrets first."
+            : "Sent to your worker only. Nothing is stored."}
+        </span>
       </div>
       {state.error && (
         <p role="alert" className="mt-3 text-sm break-words text-block-text">

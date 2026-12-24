@@ -84,6 +84,8 @@ const nextConfig: NextConfig = {
   env: { NEXT_PUBLIC_TENON_WORKER_URL: workerUrl, NEXT_PUBLIC_TENON_MODE: mode },
   poweredByHeader: false,
   headers: async () => [{ source: "/:path*", headers }],
+  // The scanner lives on the home page; a typed or guessed /scan goes to it.
+  redirects: async () => [{ source: "/scan", destination: "/#scan", permanent: false }],
   allowedDevOrigins: ["127.0.0.1"],
   images: {
     remotePatterns: [{ protocol: "https", hostname: "avatars.githubusercontent.com" }],

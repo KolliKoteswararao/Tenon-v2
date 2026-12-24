@@ -66,7 +66,11 @@ export async function highlight(code: string, lang: Lang): Promise<string> {
     lang,
     themes: { light: "github-light", dark: "github-dark" },
     defaultColor: false,
-    // The theme's comment grey is under 4.5:1 on the obsidian surface.
-    colorReplacements: { "github-dark": { "#6a737d": "#8b949e" } },
+    // Theme colours under 4.5:1 on our surfaces: comment grey on obsidian, and
+    // keyword red and parameter orange on paper.
+    colorReplacements: {
+      "github-light": { "#d73a49": "#cf222e", "#e36209": "#953800" },
+      "github-dark": { "#6a737d": "#8b949e" },
+    },
   });
 }

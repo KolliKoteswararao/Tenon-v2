@@ -1,3 +1,5 @@
+import { InstallLink } from "./install-link";
+
 /** Shown by a hosted build wherever a feature needs the visitor's own machine. */
 export function LocalOnly({ children }: { children: React.ReactNode }) {
   return (
@@ -6,6 +8,9 @@ export function LocalOnly({ children }: { children: React.ReactNode }) {
         Live <code className="font-mono">tenon proxy</code> telemetry runs locally.
       </p>
       <p className="mt-1 max-w-prose text-sm text-muted">{children}</p>
+      <p className="mt-2">
+        <InstallLink />
+      </p>
     </div>
   );
 }

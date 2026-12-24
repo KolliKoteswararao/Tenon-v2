@@ -267,7 +267,7 @@ export function WireStage({
         <Node
           actor="proxy"
           title="Tenon Proxy"
-          where="V1, on your laptop"
+          where="On your laptop"
           icon={<Laptop {...icon} />}
           register={register}
           state={gatewayState("proxy", scenario, step)}
@@ -278,7 +278,7 @@ export function WireStage({
         <div
           className={`relative z-10 flex min-h-20 flex-col items-center justify-center gap-2 lg:col-start-4 lg:row-start-1 lg:min-h-0 lg:justify-between lg:py-1 ${rogue ? "max-lg:items-start max-lg:pl-14" : "max-lg:items-end"}`}
         >
-          <p className="text-center text-xs text-muted">Agent-TCP 3-way handshake</p>
+          <p className="text-center text-xs text-muted">Signed 3-way handshake</p>
           <ol className="flex gap-1 font-mono text-[11px]" aria-label="Handshake frames">
             {["SYN", "SYN-ACK", "ACK"].map((phase) => (
               <li
@@ -311,7 +311,7 @@ export function WireStage({
         <Node
           actor="shield"
           title="Tenon Shield"
-          where="V3, in your VPC"
+          where="In front of your server"
           icon={<ShieldCheck {...icon} />}
           register={register}
           state={gatewayState("shield", scenario, step)}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveMode, resolveWorkerUrl, securityHeaders } from "../next.config.ts";
+import config, { resolveMode, resolveWorkerUrl, securityHeaders } from "../next.config.ts";
 
 test("mode defaults to local, to hosted on Vercel, and rejects typos", () => {
   assert.equal(resolveMode({}), "local");
@@ -49,4 +49,10 @@ test("connect-src lists only what the app calls", () => {
     connect("hosted"),
     "'self' https://w.example.test https://api.github.com https://p.supabase.co",
   );
+});
+
+test("/scan lands on the scan box instead of a 404", async () => {
+  assert.deepEqual(await config.redirects!(), [
+    { source: "/scan", destination: "/#scan", permanent: false },
+  ]);
 });

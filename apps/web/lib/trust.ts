@@ -184,8 +184,7 @@ export async function findTrust(slug: string): Promise<Found> {
   if (!url || !key) {
     return {
       kind: "missing",
-      reason:
-        "This installation has no Supabase project configured, so only the demo organization exists.",
+      reason: "Only the demo organization exists on this site.",
     };
   }
   try {

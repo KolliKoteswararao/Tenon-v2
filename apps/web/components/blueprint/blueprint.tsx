@@ -47,7 +47,7 @@ function Side({
   initial,
 }: {
   title: string;
-  summary: string;
+  summary: React.ReactNode;
   parts: Part[];
   labels: [string, string];
   initial: string;
@@ -106,7 +106,7 @@ function Side({
 
 export function Blueprint() {
   return (
-    <section id="plug-in">
+    <section id="plug-in" className="border-b border-line">
       <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 sm:py-20">
         <h2 className="max-w-3xl font-serif text-4xl leading-tight sm:text-5xl">
           How it plugs in
@@ -117,7 +117,17 @@ export function Blueprint() {
         <div className="mt-8 grid items-start gap-4 lg:grid-cols-2">
           <Side
             title="On your laptop"
-            summary="One command rewrites your MCP config. Claude Code and Cursor need no other change."
+            summary={
+              <>
+                One command rewrites your MCP config. It reads{" "}
+                <code className="font-mono text-[0.85em]">.mcp.json</code> by default; for Cursor,
+                pass{" "}
+                <code className="font-mono text-[0.85em] break-words">
+                  --config .cursor/mcp.json
+                </code>
+                .
+              </>
+            }
             parts={CLIENT}
             labels={["rewritten by", "launches"]}
             initial="wrap"

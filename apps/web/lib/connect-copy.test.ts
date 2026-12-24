@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { accessHint, privateNote, publicOnly, workerStatus } from "./connect-copy.ts";
+import { accessHint, privateNote, publicOnly, scanFailure, workerStatus } from "./connect-copy.ts";
 
 const token = { github_token: true, public_only: false };
 const narrow = { github_token: true, public_only: true };
@@ -50,4 +50,64 @@ test("the scan page suggests a token only where one would help", () => {
     assert.match(hint, /only scans public repositories/);
     assert.match(hint, /run tenon scan \./);
   }
+});
+
+const failed = (code: string, message: string, resetEpochS: number | null = null) => ({
+  code,
+  message,
+  resetEpochS,
+});
+const visitor = { name: "octo/hello", ref: undefined, hosted: true, onlyPublic: true };
+const operator = { name: "octo/hello", ref: undefined, hosted: false, onlyPublic: false };
+
+test("a hosted scan failure never mentions the operator's token", () => {
+  const raw = "it does not exist, or it is private and GITHUB_TOKEN cannot read it";
+  for (const [error, said] of [
+    [failed("github_not_found", raw), /^GitHub has no public repository called octo\/hello\.$/],
+    [
+      failed("github_rate_limited", "Set GITHUB_TOKEN.", 1_800_000_000),
+      /^The shared GitHub limit is used up\. It resets at .+\.$/,
+    ],
+    [
+      failed("github_rate_limited", "Set GITHUB_TOKEN."),
+      /^The shared GitHub limit is used up\. Try again later\.$/,
+    ],
+    [
+      failed("github_bad_token", "Bad credentials"),
+      /^The scanner can’t reach GitHub right now\. Try again later\.$/,
+    ],
+    [
+      failed("github_forbidden", "Resource not accessible by personal access token"),
+      /^GitHub refused to show octo\/hello\.$/,
+    ],
+  ] as const) {
+    const shown = scanFailure(error, visitor);
+    assert.match(shown.message, said);
+    assert.doesNotMatch(`${shown.message} ${shown.hint ?? ""}`, /token/i);
+  }
+});
+
+test("a hosted 404 on a branch does not say the repository is missing", () => {
+  const shown = scanFailure(failed("github_not_found", ""), { ...visitor, ref: "nope" });
+  assert.equal(
+    shown.message,
+    "GitHub has no public repository called octo/hello, or it has no branch or tag called nope.",
+  );
+});
+
+test("a local scan failure keeps the worker's words and the token advice", () => {
+  const shown = scanFailure(failed("github_bad_token", "GitHub refused (401)"), operator);
+  assert.equal(shown.message, "GitHub refused (401)");
+  assert.match(shown.hint!, /Replace it and restart tenon-worker/);
+});
+
+test("any other failure is passed on as the worker worded it", () => {
+  assert.deepEqual(scanFailure(failed("scan_timeout", "the scan took too long"), visitor), {
+    message: "the scan took too long",
+    hint: null,
+  });
+});
+
+test("a hosted worker without a token says nothing about tokens", () => {
+  assert.doesNotMatch(workerStatus(none, true), /token/i);
 });

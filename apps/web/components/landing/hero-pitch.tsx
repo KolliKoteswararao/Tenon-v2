@@ -2,7 +2,7 @@ const FACTS = [
   "Apache-2.0",
   "MCP 2026-07-28 & 2025",
   "Deterministic Rust (no LLM)",
-  "100% Local Runtime",
+  "Proxy runs on your machine",
 ];
 
 /** What Tenon is, beside the scanner. */
@@ -13,9 +13,9 @@ export function HeroPitch() {
         Security guardrails and deterministic undo for MCP agents.
       </h1>
       <p className="mt-5 max-w-xl text-base text-muted">
-        Scan public MCP repos statically. Then one Rust proxy snapshots your agent’s file edits, so
-        one command rolls them back. In enforce mode it also stops rug-pulls and secret-file access,
-        and holds writes once any server returns untrusted content.
+        For developers whose AI agents use MCP (Model Context Protocol) tools. Check a server’s
+        public code here, free. Then run Tenon on your machine: it copies a file before an MCP tool
+        changes it, so one command puts it back.
       </p>
       <ul aria-label="At a glance" className="mt-5 flex flex-wrap gap-1.5">
         {FACTS.map((fact) => (
@@ -27,6 +27,9 @@ export function HeroPitch() {
           </li>
         ))}
       </ul>
+      <a href="#install" className="mt-5 inline-block text-sm underline underline-offset-4">
+        Install the local proxy
+      </a>
     </div>
   );
 }

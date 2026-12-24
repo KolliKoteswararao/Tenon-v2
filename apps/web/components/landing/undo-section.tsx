@@ -63,7 +63,7 @@ function FlowStrip() {
         <span aria-hidden="true" className="mr-2 font-mono text-clean">
           ↩
         </span>
-        undo restores that copy (no Shield involved)
+        <Mono>tenon undo</Mono> puts that copy back, on your machine
       </p>
     </div>
   );
@@ -78,7 +78,8 @@ export function UndoSection() {
         </h2>
         <p className="mt-3 max-w-2xl text-muted">
           Stopping a bad call is one half. The other is taking back the file changes that did run,
-          without overwriting work you did since. It all happens on your machine.
+          without overwriting work you did since. It all happens on your machine. Edits made by your
+          agent’s built-in editor or shell are not covered.
         </p>
 
         <FlowStrip />

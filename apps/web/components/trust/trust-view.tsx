@@ -75,7 +75,7 @@ export function TrustView({ page }: { page: TrustPage }) {
   return (
     <div className="space-y-10">
       <header>
-        <p className="text-xs text-muted">{attested ? "Verified MCP Trust Center" : "MCP Trust Center"}</p>
+        <p className="text-xs text-muted">{page.demo ? "Demo Trust Center" : "MCP Trust Center"}</p>
         <h1 className="mt-1 font-serif text-4xl break-words sm:text-5xl">{page.name}</h1>
         <p className="mt-2 max-w-prose text-muted">{page.description}</p>
         <p

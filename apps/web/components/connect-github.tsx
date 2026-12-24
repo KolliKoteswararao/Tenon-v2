@@ -124,7 +124,7 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
     >
       <div className="flex items-center justify-between border-b border-line px-4 py-3">
         <h2 id="connect-title" className="text-sm font-medium">
-          {connection ? "Choose a repository to scan" : "Connect GitHub"}
+          {connection ? "Choose a repository to scan" : "List my repos"}
         </h2>
         <button type="button" onClick={onClose} aria-label="Close" className="text-muted">
           <X size={16} />
@@ -189,6 +189,12 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
         </>
       ) : (
         <div className="space-y-5 p-4">
+          {HOSTED && (
+            <p className="text-sm">
+              Public repositories only. For private code, run <code>tenon scan .</code> on your
+              machine.
+            </p>
+          )}
           {client && (
             <button
               type="button"
@@ -201,7 +207,7 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
           {client && (
             <p className="-mt-3 text-xs text-muted">
               Sign-in asks only to read your profile (<code>read:user</code>), so it lists public
-              repositories. To list private ones, use a token below.
+              repositories.{!HOSTED && " To list private ones, use a token below."}
             </p>
           )}
           <form
@@ -228,36 +234,38 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
               </button>
             </div>
           </form>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (token.trim()) void load({ token: token.trim() }, true);
-            }}
-          >
-            <label htmlFor="gh-token" className="text-sm">
-              Or a personal access token, to include private ones
-            </label>
-            <div className="mt-1.5 flex gap-2">
-              <input
-                id="gh-token"
-                type="password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                autoComplete="off"
-                placeholder="github_pat_…"
-                className={field}
-              />
-              <button type="submit" disabled={busy || !token.trim()} className={submit}>
-                Connect
-              </button>
-            </div>
-            <p className="mt-2 text-xs text-muted">
-              The token goes only to api.github.com and is forgotten when you close this tab. A
-              fine-grained token with read-only repository metadata is enough.
-            </p>
-          </form>
+          {!HOSTED && (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (token.trim()) void load({ token: token.trim() }, true);
+              }}
+            >
+              <label htmlFor="gh-token" className="text-sm">
+                Or a personal access token, to include private ones
+              </label>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  id="gh-token"
+                  type="password"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  autoComplete="off"
+                  placeholder="github_pat_…"
+                  className={field}
+                />
+                <button type="submit" disabled={busy || !token.trim()} className={submit}>
+                  Connect
+                </button>
+              </div>
+              <p className="mt-2 text-xs text-muted">
+                The token goes only to api.github.com and is forgotten when you close this tab. A
+                fine-grained token with read-only repository metadata is enough.
+              </p>
+            </form>
+          )}
           {busy && <p className="text-sm text-muted">Asking GitHub…</p>}
-          {!client && (
+          {!client && !HOSTED && (
             <p className="border-t border-line pt-3 text-xs text-muted">
               One-click GitHub sign-in turns on once the Supabase variables in{" "}
               <code>apps/web/.env.example</code> are set.

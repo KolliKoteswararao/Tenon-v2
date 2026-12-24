@@ -32,10 +32,19 @@ test("the hero states both halves and four facts", () => {
     "Apache-2.0",
     "MCP 2026-07-28 & 2025",
     "Deterministic Rust (no LLM)",
-    "100% Local Runtime",
+    "Proxy runs on your machine",
   ]) {
     assert.ok(text(html).includes(fact), fact);
   }
+});
+
+test("the hero says who it is for and where to install", () => {
+  const html = renderToStaticMarkup(createElement(HeroPitch));
+  assert.match(
+    text(html),
+    /For developers whose AI agents use MCP \(Model Context Protocol\) tools\. Check a server’s public code here, free\. Then run Tenon on your machine: it copies a file before an MCP tool changes it, so one command puts it back\./,
+  );
+  assert.match(html, /<a href="#install"[^>]*>Install the local proxy<\/a>/);
 });
 
 test("how it works separates the hosted scan from four local steps", () => {
@@ -49,9 +58,14 @@ test("how it works separates the hosted scan from four local steps", () => {
   for (const title of ["Pin &amp; Guard", "Classify", "Snapshot &amp; Cap", "Conflict-Safe Undo"]) {
     assert.ok(steps.includes(title), title);
   }
-  // The default mode stops nothing, and the page has to say so.
+  // The default mode stops nothing, and the page has to say so before the steps.
+  const warned = html.indexOf("Out of the box Tenon only records and keeps copies.");
+  assert.ok(warned > -1 && warned < html.indexOf('aria-label="Runtime pipeline"'));
+  assert.match(words, /Blocking and approvals need enforce mode/);
   assert.match(words, /audit/);
   assert.match(words, /--mode enforce/);
+  assert.match(words, /pauses until you approve it \( HOLD \)/);
+  assert.match(words, /after the agent has read outside text \(tainted\)/);
   // The preview has its own section; showing it here too would repeat it.
   assert.doesNotMatch(words, /Interactive preview/);
 });
@@ -80,17 +94,32 @@ test("the flow strip is the local path, with no Shield in it", () => {
     words.trim(),
     "agent call proxy saves a pre-write copy in .tenon/blobs (logged in SQLite) MCP server writes the file",
   );
-  assert.match(text(html), /undo restores that copy \(no Shield involved\)/);
+  assert.match(text(html), /tenon undo puts that copy back, on your machine/);
 });
 
-test("the quickstart is three commands, and says what routes calls through the proxy", () => {
+test("undo says what it does not cover", () => {
+  const html = renderToStaticMarkup(createElement(UndoSection));
+  assert.match(
+    text(html),
+    /Edits made by your agent’s built-in editor or shell are not covered\./,
+  );
+});
+
+test("the quickstart starts from nothing: install, wrap, lock, undo", () => {
   const html = renderToStaticMarkup(createElement(HowItWorks));
   const snippet = /<pre class="shiki">(.*?)<\/pre>/s.exec(html)?.[1] ?? "";
   assert.deepEqual(
     snippet.split("\n").map((line) => line.split("#")[0]!.trim()),
-    ["tenon scan .", "tenon lock", "tenon undo --last 1"],
+    [
+      "cargo install --locked --git https://github.com/KolliKoteswararao/Tenon-v2 tenon-cli",
+      "tenon wrap",
+      "tenon lock",
+      "tenon undo",
+    ],
   );
-  assert.match(text(html), /tenon wrap/);
+  assert.match(html, /id="install"/);
+  assert.match(text(html), /Needs Rust 1\.89\+ and a C toolchain/);
+  assert.doesNotMatch(text(html), /from a clone/);
 });
 
 const view = (...events: DemoEvent[]) =>

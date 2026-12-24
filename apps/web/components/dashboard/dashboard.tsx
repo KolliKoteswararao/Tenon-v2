@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { HOSTED } from "@/lib/config";
 import { Tabs } from "../tabs";
 import { Alerts } from "./alerts";
 import { History } from "./history";
@@ -41,7 +42,9 @@ export function Dashboard() {
         </p>
       </div>
       <p className="mt-2 mb-5 max-w-prose text-muted">
-        What your local gateway is doing right now, and the calls waiting on you.
+        {HOSTED
+          ? "This view runs on your own machine. Here you can try the undo preview."
+          : "What your local gateway is doing right now, and the calls waiting on you."}
       </p>
       <Tabs<Id>
         group="dashboard"
@@ -51,7 +54,8 @@ export function Dashboard() {
           { id: "live", label: "Live Gateway", count: state.holds.length || undefined },
           { id: "history", label: "Undo & History" },
           { id: "inventory", label: "Shadow MCP" },
-          { id: "keys", label: "Keys" },
+          // Key rotation is for whoever operates a shield, not for a visitor.
+          ...(HOSTED ? [] : [{ id: "keys" as const, label: "Keys" }]),
           { id: "alerts", label: "Alerts" },
         ]}
       />
@@ -66,9 +70,11 @@ export function Dashboard() {
         <div hidden={tab !== "inventory"}>
           <Inventory seen={servers} />
         </div>
-        <div hidden={tab !== "keys"}>
-          <Keys />
-        </div>
+        {!HOSTED && (
+          <div hidden={tab !== "keys"}>
+            <Keys />
+          </div>
+        )}
         <div hidden={tab !== "alerts"}>
           <Alerts />
         </div>

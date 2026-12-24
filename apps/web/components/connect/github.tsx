@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { HOSTED } from "@/lib/config";
 import { privateNote, publicOnly, workerStatus } from "@/lib/connect-copy";
 import { badgeMarkdown, workflowYaml } from "@/lib/generators";
+import { REPO_GIT } from "@/lib/nav";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { Snippet } from "../code";
 import { useApp } from "../providers";
@@ -49,15 +50,16 @@ export function GitHubConnector({
         {!connection ? (
           <div className="mt-3 rounded-md border border-line bg-surface p-4">
             <p className="text-sm">
-              Connect with a username, a personal access token or GitHub sign-in to list what you
-              can scan.
+              {HOSTED
+                ? "Enter a GitHub username to list its public repositories."
+                : "Connect with a username, a personal access token or GitHub sign-in to list what you can scan."}
             </p>
             <button
               type="button"
               onClick={openConnect}
               className="mt-3 rounded bg-ink px-4 py-2 text-sm text-paper"
             >
-              Connect GitHub
+              List my repos
             </button>
           </div>
         ) : (
@@ -118,11 +120,14 @@ export function GitHubConnector({
 
       <div className="min-w-0 space-y-3">
         <h2 className="font-serif text-2xl">Scan every push</h2>
-        <Field label="Git URL of your Tenon source" hint="CI builds the tenon command from it.">
+        <Field
+          label="Tenon source (change only if you forked it)"
+          hint="CI builds the tenon command from it."
+        >
           <input
             value={source}
             onChange={(e) => onSource(e.target.value)}
-            placeholder="https://github.com/your-org/tenon"
+            placeholder={REPO_GIT}
             spellCheck={false}
             className={input}
           />

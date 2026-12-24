@@ -44,7 +44,7 @@ export function FindingCard({ finding }: { finding: Finding }) {
           [
             ["What happened", summary.what_happened],
             ["What’s at stake", summary.at_stake],
-            ["How Tenon stops it", summary.how_tenon_stops],
+            ["With Tenon in enforce mode", summary.how_tenon_stops],
           ] as const
         ).map(([term, text]) => (
           <div key={term} className="min-w-0 px-4 py-3">

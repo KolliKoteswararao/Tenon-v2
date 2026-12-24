@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" rx="6" fill="#16171a"/>
+  <!-- A tenon seated in its mortise, as in the top bar. -->
+  <path transform="translate(6 6)" d="M1 1h18v6h-6v6h6v6H1v-6h6V7H1z" fill="#f7f6f2"/>
+</svg>

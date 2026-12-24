@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { REPO_GIT } from "@/lib/nav";
 import { Tabs } from "../tabs";
 import { BridgeStatus } from "./bridge-status";
 import { ClientConfigConnector } from "./client-config";
@@ -11,7 +12,7 @@ type Id = "github" | "client" | "shield";
 
 export function ConnectHub() {
   const [tab, setTab] = useState<Id>("github");
-  const [source, setSource] = useState("");
+  const [source, setSource] = useState(REPO_GIT);
   return (
     <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-10 sm:px-6">
       <h1 className="font-serif text-4xl sm:text-5xl">Connectors</h1>

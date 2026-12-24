@@ -52,3 +52,9 @@ test("the other files are consistent with the form", () => {
     "[![Tenon grade](http://127.0.0.1:4311/api/badge/octo/hello)](http://127.0.0.1:4311/scan/octo/hello)",
   );
 });
+
+test("an emptied source field still yields files that build", () => {
+  const git = "https://github.com/KolliKoteswararao/Tenon-v2.git";
+  assert.ok(composeYaml("").includes(`context: "${git}"`));
+  assert.ok(workflowYaml("  ").includes(`cargo install --locked --git ${git} tenon-cli`));
+});

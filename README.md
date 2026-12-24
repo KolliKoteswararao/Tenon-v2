@@ -87,7 +87,7 @@ tenon undo
 
 `tenon undo` takes `--last N` (default 1), `--receipt <id>` or `--session <id>`,
 and `--force`. It undoes newest first. If a file is not what the agent left, it
-changes nothing and exits 1. The local dashboard's **History** tab does the same,
+changes nothing and exits 1. The local dashboard's **Undo & History** tab does the same,
 one receipt at a time.
 
 All of it lives in `tenon.toml`, and every setting is optional. These are the

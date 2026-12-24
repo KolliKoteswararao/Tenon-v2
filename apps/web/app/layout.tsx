@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Instrument_Serif, JetBrains_Mono } from "next/font/google";
+import { SiteFooter } from "@/components/footer";
 import { Providers } from "@/components/providers";
 import { TopBar } from "@/components/top-bar";
 import "./globals.css";
@@ -12,10 +13,15 @@ const instrument = Instrument_Serif({
 });
 const jetbrains = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains" });
 
+// The preview image and icon are files beside this one. Pages inherit these
+// tags and fill the preview's title in from their own.
 export const metadata: Metadata = {
-  title: "Tenon: the trust layer for MCP and AI agents",
+  metadataBase: new URL("https://tenon-v2.vercel.app"),
+  title: "Tenon: security scanner and undo for MCP agent tools",
   description:
-    "Deterministic scanning, a client proxy and a server shield for Model Context Protocol traffic.",
+    "Scan a public MCP server free in your browser. Then run a local proxy that copies files before MCP tools change them, so you can undo. Open source.",
+  openGraph: { type: "website", siteName: "Tenon" },
+  twitter: { card: "summary_large_image" },
 };
 
 // Applies the stored theme before first paint so the page never flashes.
@@ -33,12 +39,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <Providers>
           <TopBar />
           <main>{children}</main>
-          <footer className="border-t border-line">
-            <p className="mx-auto max-w-7xl px-4 py-8 text-sm text-muted sm:px-6">
-              Tenon decides with fixed rules, signatures and parsers. No model sits in the security
-              path.
-            </p>
-          </footer>
+          <SiteFooter />
         </Providers>
       </body>
     </html>
