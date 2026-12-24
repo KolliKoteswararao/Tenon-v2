@@ -116,7 +116,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       request,
       runScenario: (id) => {
         setRequest((previous) => ({ id, nonce: (previous?.nonce ?? 0) + 1 }));
-        goTo("how-it-works");
+        goTo("attacks");
       },
       pasteConfig: () => {
         setHeroTab("config");

@@ -6,6 +6,7 @@ import { useState } from "react";
 import { FIXTURE_OWNER, FIXTURES } from "@/lib/config";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { ConfigInput, ConfigResults, useConfigAudit } from "./config-analyzer";
+import { HeroPitch } from "./landing/hero-pitch";
 import { useApp, type HeroTab } from "./providers";
 
 const TABS: { id: HeroTab; label: string }[] = [
@@ -88,17 +89,9 @@ export function Hero() {
         event.currentTarget.style.setProperty("--my", `${event.clientY - box.top}px`);
       }}
     >
-      <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 sm:py-16">
+      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 sm:py-16">
         <div className="grid items-start gap-8 lg:grid-cols-[1.05fr_1fr] lg:gap-12">
-          <div className="min-w-0">
-            <h1 className="font-serif text-[2.75rem] leading-[1.02] tracking-tight text-balance sm:text-6xl xl:text-7xl">
-              The two-sided trust layer between AI agents and everything they touch.
-            </h1>
-            <p className="mt-5 max-w-xl text-base text-muted">
-              Scan an MCP server before you install it. Put a proxy beside your agent and a shield in
-              front of your server, and every tool call is signed, checked and recorded.
-            </p>
-          </div>
+          <HeroPitch />
 
           <div className="min-w-0 rounded-md border border-line-strong bg-surface">
             <div role="tablist" aria-label="What to check" className="flex border-b border-line">

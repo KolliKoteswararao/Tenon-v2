@@ -79,7 +79,7 @@ export function Visualizer() {
   };
 
   return (
-    <section ref={section} id="how-it-works" className="border-b border-line">
+    <section ref={section} id="attacks" className="border-b border-line">
       <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 sm:py-20">
         <h2 className="max-w-3xl font-serif text-4xl leading-tight sm:text-5xl">
           Watch four attacks meet the wire

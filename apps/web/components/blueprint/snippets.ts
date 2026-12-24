@@ -99,8 +99,8 @@ public_key = "<from tenon keygen on the laptop>"`,
     detail: "Not published",
     file: "docker-compose.yml",
     lang: "yaml",
-    code: `# The shield image ships with packaging (Phase 7). Until then, run
-# \`tenon shield --config shield.toml\` on a host in the same network.
+    code: `# Build the image from deploy/Dockerfile.shield and push it to your
+# registry. See deploy/docker-compose.example.yml for the full file.
 services:
   shield:
     image: your-registry/tenon-shield
