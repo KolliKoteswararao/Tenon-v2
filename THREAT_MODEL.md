@@ -221,11 +221,13 @@ it. The check protects against web pages, not against local programs.
   repository only if GitHub's metadata says `"private": false`, answers 404
   otherwise, and stores nothing it cannot confirm is public. It cannot see what
   the token is scoped to, so this check is a second barrier: scope the token to
-  public repositories, read-only. Anyone who can reach the worker spends the
-  token's quota. The per-address request limit and the cap on concurrent scans
-  are the only brakes, and a caller with many addresses gets past the first. A
-  repository made private later keeps a report already stored and listed, until
-  it ages out of the 1,000-scan cache or the cache file is deleted.
+  public repositories, read-only. File contents are downloaded from the raw host
+  without the token, by branch name, so a push during a scan can mix two
+  versions or fail it. Anyone who can reach the worker spends the token's quota.
+  The per-address request limit and the cap on concurrent scans are the only
+  brakes, and a caller with many addresses gets past the first. A repository
+  made private later keeps a report already stored and listed, until it ages out
+  of the 1,000-scan cache or the cache file is deleted.
 - The web app does not send the operator token, so it cannot reopen a private
   repository's stored result, and it cannot scan on a networked worker that has
   `GITHUB_TOKEN` set and the flag off.

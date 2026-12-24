@@ -195,6 +195,23 @@ impl Worker {
 }
 
 #[tokio::test]
+async fn health_says_the_worker_reads_public_repositories_only() {
+    let worker = public_only(source()).await;
+    let health = Client::new()
+        .get(format!("{}/health", worker.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let health: Value = serde_json::from_str(&health).unwrap();
+    assert_eq!(health["public_only"], true);
+    assert_eq!(health["github_token"], true);
+    assert!(!health.to_string().contains(TOKEN));
+}
+
+#[tokio::test]
 async fn a_visitor_scans_a_public_repository_and_it_is_stored() {
     let worker = public_only(with_metadata(&[PUBLIC])).await;
     let (event, body) = worker.scan().await;

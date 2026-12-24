@@ -1,4 +1,5 @@
 import { WORKER_DOWN, WORKER_URL } from "./config";
+import type { WorkerHealth } from "./connect-copy";
 import { readWithStall } from "./stream";
 import type { ConfigAudit, Scenario, ScenarioId, ScanPayload } from "./types";
 
@@ -63,8 +64,8 @@ export async function lookupScan(
   return (await (await call(path, { signal })).json()) as ScanPayload | null;
 }
 
-export async function workerHealth(signal: AbortSignal): Promise<{ github_token: boolean }> {
-  return (await (await call("/health", { signal })).json()) as { github_token: boolean };
+export async function workerHealth(signal: AbortSignal): Promise<WorkerHealth> {
+  return (await (await call("/health", { signal })).json()) as WorkerHealth;
 }
 
 export interface ScanProgress {

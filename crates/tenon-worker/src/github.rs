@@ -221,9 +221,16 @@ impl GitHub {
         url
     }
 
-    async fn get(&self, url: Url, accept: &str, what: &str) -> Result<Response, GitHubError> {
+    /// `token` is what this one request may carry.
+    async fn get(
+        &self,
+        url: Url,
+        accept: &str,
+        what: &str,
+        token: Option<&str>,
+    ) -> Result<Response, GitHubError> {
         let mut request = self.client.get(url).header(ACCEPT, accept);
-        if let Some(token) = &self.token {
+        if let Some(token) = token {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         let response = request
@@ -289,7 +296,14 @@ impl GitHub {
             ],
         );
         url.set_query(Some("recursive=1"));
-        let response = self.get(url, "application/vnd.github+json", what).await?;
+        let response = self
+            .get(
+                url,
+                "application/vnd.github+json",
+                what,
+                self.token.as_deref(),
+            )
+            .await?;
         let body = read_capped(response, MAX_TREE_BYTES)
             .await?
             .ok_or_else(|| GitHubError::Network("the tree listing is too large".into()))?;
@@ -298,15 +312,17 @@ impl GitHub {
     }
 
     /// With a token, blobs by hash (consistent, and works for private
-    /// repositories). Without one, the raw host, which does not spend the
-    /// 60 requests an hour an anonymous API caller gets.
+    /// repositories). Without one, and in public-only mode, the raw host and no
+    /// credential: it spends none of the API quota and serves only what is
+    /// public.
     async fn download(
         &self,
         target: &RepoRef,
         entry: &Entry,
         what: &str,
     ) -> Result<Download, GitHubError> {
-        let url = if self.token.is_some() {
+        let token = self.token.as_deref().filter(|_| !self.public_only);
+        let url = if token.is_some() {
             Self::url(
                 &self.api,
                 [
@@ -329,7 +345,7 @@ impl GitHub {
         };
         let what = format!("{what}: {}", entry.path);
         let response = self
-            .get(url, "application/vnd.github.raw+json", &what)
+            .get(url, "application/vnd.github.raw+json", &what, token)
             .await?;
         let path = entry.path.clone();
         let Some(bytes) = read_capped(response, MAX_FILE_BYTES).await? else {
@@ -346,7 +362,14 @@ impl GitHub {
     /// `"private": false` counts as private.
     async fn says_public(&self, target: &RepoRef, what: &str) -> Result<bool, GitHubError> {
         let url = Self::url(&self.api, ["repos", &target.owner, &target.repo]);
-        let response = self.get(url, "application/vnd.github+json", what).await?;
+        let response = self
+            .get(
+                url,
+                "application/vnd.github+json",
+                what,
+                self.token.as_deref(),
+            )
+            .await?;
         let body = read_capped(response, MAX_METADATA_BYTES)
             .await?
             .unwrap_or_default();

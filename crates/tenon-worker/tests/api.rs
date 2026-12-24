@@ -114,6 +114,7 @@ async fn health_reports_configuration_without_secrets() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "tenon-worker");
     assert_eq!(body["github_token"], false);
+    assert_eq!(body["public_only"], false);
     assert_eq!(body["ingest_enabled"], false);
 }
 

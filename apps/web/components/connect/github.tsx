@@ -3,33 +3,16 @@
 import { Lock } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { workerHealth } from "@/lib/api";
+import { HOSTED } from "@/lib/config";
+import { privateNote, publicOnly, workerStatus } from "@/lib/connect-copy";
 import { badgeMarkdown, workflowYaml } from "@/lib/generators";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { Snippet } from "../code";
 import { useApp } from "../providers";
+import { useWorkerHealth } from "../use-worker-health";
 import { Field, input } from "./field";
 
 const PAGE = 8;
-const PRIVATE_NOTE = "Private — requires GITHUB_TOKEN on worker or local tenon scan";
-
-function useWorkerToken(): string | null {
-  const [status, setStatus] = useState<string | null>(null);
-  useEffect(() => {
-    const abort = new AbortController();
-    workerHealth(abort.signal)
-      .then(({ github_token }) =>
-        setStatus(
-          github_token
-            ? "The worker has a GITHUB_TOKEN. Private repositories it can read will scan."
-            : "The worker has no GITHUB_TOKEN: public repositories only, 60 GitHub requests an hour.",
-        ),
-      )
-      .catch((cause: Error) => !abort.signal.aborted && setStatus(cause.message));
-    return () => abort.abort();
-  }, []);
-  return status;
-}
 
 export function GitHubConnector({
   source,
@@ -40,7 +23,9 @@ export function GitHubConnector({
 }) {
   const { connection, openConnect } = useApp();
   const router = useRouter();
-  const token = useWorkerToken();
+  const { health, error } = useWorkerHealth();
+  const status = health ? workerStatus(health, HOSTED) : error;
+  const note = privateNote(publicOnly(health, HOSTED));
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(PAGE);
   const [address, setAddress] = useState("");
@@ -60,7 +45,7 @@ export function GitHubConnector({
     <div className="grid gap-6 lg:grid-cols-2">
       <div className="min-w-0">
         <h2 className="font-serif text-2xl">Your repositories</h2>
-        {token && <p className="mt-1 text-sm break-words text-muted">{token}</p>}
+        {status && <p className="mt-1 text-sm break-words text-muted">{status}</p>}
         {!connection ? (
           <div className="mt-3 rounded-md border border-line bg-surface p-4">
             <p className="text-sm">
@@ -98,7 +83,7 @@ export function GitHubConnector({
                     {repo.private && (
                       <p className="mt-1 flex items-start gap-1.5 text-xs text-tainted">
                         <Lock size={12} className="mt-0.5 shrink-0" />
-                        {PRIVATE_NOTE}
+                        {note}
                       </p>
                     )}
                   </div>

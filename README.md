@@ -160,9 +160,14 @@ personal access token with repository access set to *Public repositories
 networked address without an operator token, and any visitor may scan. It asks
 GitHub about each repository first, and one that is not public gets the same 404
 as one that does not exist. Still create the token that narrow: the worker cannot
-see what a token may read. With a token every downloaded file is an API request,
-plus about three per scan, so a repository at the 150-file limit costs about 153
-of the 5,000.
+see what a token may read.
+
+In this mode the token is sent only to GitHub's API, about three requests a scan,
+and files are downloaded from `raw.githubusercontent.com` without it. So a scan
+costs the same quota whatever its size. GitHub
+[limits those unauthenticated downloads too](https://github.blog/changelog/2025-05-08-updated-rate-limits-for-unauthenticated-requests/),
+by address and separately from the 5,000. Without the flag, a worker with a token
+spends one API request on every file.
 
 On Fly.io:
 

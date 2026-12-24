@@ -135,6 +135,43 @@ async fn rate_limit_and_plain_403_are_told_apart() {
 }
 
 #[tokio::test]
+async fn public_only_takes_file_bodies_from_the_raw_host_without_the_token() {
+    let files = [
+        ("src/a.ts", "export const a = 1;"),
+        ("lib/b.ts", "export {}"),
+    ];
+    let (api, api_mock) = github(Repo {
+        metadata: vec![r#"{"private": false}"#],
+        ..repo(&files)
+    })
+    .await;
+    let (raw, raw_mock) = github(repo(&files)).await;
+    let client = GitHub::with_bases(&api, &raw, Some("t0ken".into()))
+        .unwrap()
+        .public_only(true);
+    let target = parse_github_repo("octo/hello").unwrap();
+    let snapshot = client.fetch(&target, &|_| {}).await.unwrap();
+
+    assert_eq!(snapshot.files.len(), 2);
+    // The API is asked for the metadata and the listing, and nothing else.
+    assert_eq!(
+        *api_mock.requests.lock().unwrap(),
+        [
+            "/repos/octo/hello",
+            "/repos/octo/hello/git/trees/HEAD?recursive=1"
+        ]
+    );
+    let mut downloads = raw_mock.requests.lock().unwrap().clone();
+    downloads.sort();
+    assert_eq!(
+        downloads,
+        ["/octo/hello/HEAD/lib/b.ts", "/octo/hello/HEAD/src/a.ts"]
+    );
+    let sent = raw_mock.authorization.lock().unwrap();
+    assert!(sent.iter().all(Option::is_none), "{sent:?}");
+}
+
+#[tokio::test]
 async fn an_error_never_repeats_the_token() {
     for status in [403, 422] {
         let mock = Repo {

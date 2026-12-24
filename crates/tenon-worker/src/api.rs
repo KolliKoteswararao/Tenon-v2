@@ -363,6 +363,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "service": "tenon-worker",
             "version": env!("CARGO_PKG_VERSION"),
             "github_token": state.github.has_token(),
+            "public_only": state.github.is_public_only(),
             "ingest_enabled": !state.ingest_tokens.is_empty(),
         }),
     )

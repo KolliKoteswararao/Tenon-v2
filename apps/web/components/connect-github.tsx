@@ -5,11 +5,14 @@ import { FolderGit2, Lock, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { HOSTED } from "@/lib/config";
+import { publicOnly } from "@/lib/connect-copy";
 import { parseCredential, type Credential } from "@/lib/credential";
 import { BadCredentialError, connect } from "@/lib/github";
 import { parseGitHubRepo, scanPath } from "@/lib/parse-github-repo";
 import { supabase } from "@/lib/supabase";
 import { useApp } from "./providers";
+import { useWorkerHealth } from "./use-worker-health";
 
 const STORE = "tenon-github";
 /** The last token Supabase handed over, so that a replay of it is ignored. */
@@ -28,6 +31,8 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
   const [token, setToken] = useState("");
   const [username, setUsername] = useState("");
   const client = supabase();
+  const hasPrivate = connection?.repos.some((r) => r.private) ?? false;
+  const { health } = useWorkerHealth(open && hasPrivate);
   /** Only the newest attempt may change anything. */
   const attempt = useRef(0);
 
@@ -164,10 +169,17 @@ export function ConnectGitHub({ open, onClose }: { open: boolean; onClose: () =>
           </Command>
           <div className="space-y-2 border-t border-line px-4 py-3 text-xs text-muted">
             {connection.truncated && <p>Showing the 500 most recently pushed repositories.</p>}
-            {connection.repos.some((r) => r.private) && (
+            {hasPrivate && (
               <p>
-                Scanning a private repository needs <code>GITHUB_TOKEN</code> set where
-                tenon-worker runs. Your browser token is never sent to the worker.
+                {publicOnly(health, HOSTED) ? (
+                  "Private repositories are listed but not scanned here."
+                ) : (
+                  <>
+                    Scanning a private repository needs <code>GITHUB_TOKEN</code> set where
+                    tenon-worker runs.
+                  </>
+                )}{" "}
+                Your browser token is never sent to the worker.
               </p>
             )}
             <button type="button" onClick={disconnect} className="text-ink underline">
