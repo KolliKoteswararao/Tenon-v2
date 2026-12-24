@@ -4,7 +4,8 @@ import { AnimatePresence, motion } from "motion/react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { lookupScan, streamScan, WorkerError, type ScanProgress } from "@/lib/api";
-import { FIXTURE_OWNER } from "@/lib/config";
+import { FIXTURE_OWNER, HOSTED } from "@/lib/config";
+import { accessHint, publicOnly } from "@/lib/connect-copy";
 import { parseGitHubRepo } from "@/lib/parse-github-repo";
 import type { ScanPayload } from "@/lib/types";
 import { Findings } from "./dossier/findings";
@@ -13,27 +14,28 @@ import { LockPolicy } from "./dossier/lock-policy";
 import { OwaspMatrix } from "./dossier/owasp-matrix";
 import { Trifecta } from "./dossier/trifecta";
 import { Tabs } from "./tabs";
+import { useWorkerHealth } from "./use-worker-health";
 
 interface Failure {
   code: string;
   message: string;
-  hint: string | null;
+  /** Set when the worker said what went wrong, which is what a hint needs. */
+  error: WorkerError | null;
 }
 
 /** What to do about each error. The worker's own message is always shown. */
-function hintFor(error: WorkerError): string | null {
+function hintFor(error: WorkerError, onlyPublic: boolean): string | null {
   const local = "or clone the repository and run tenon scan . on your machine";
   switch (error.code) {
     case "github_not_found":
-      return `Check the spelling. If the repository is private, set GITHUB_TOKEN where tenon-worker runs and restart it, ${local}.`;
+    case "github_forbidden":
+      return accessHint(error.code, onlyPublic);
     case "github_rate_limited": {
       const when = error.resetEpochS
         ? `The limit resets at ${new Date(error.resetEpochS * 1000).toLocaleTimeString()}. `
         : "";
       return `${when}A GITHUB_TOKEN on the worker raises the limit, ${local}.`;
     }
-    case "github_forbidden":
-      return `The worker's token is not allowed to read this repository. Private and SSO-protected repositories need a token with access, ${local}.`;
     case "github_bad_token":
       return "GitHub rejected the worker's GITHUB_TOKEN. Replace it and restart tenon-worker.";
     default:
@@ -46,10 +48,10 @@ function failureOf(cause: unknown): Failure {
     return {
       code: `${cause.status || ""} ${cause.code}`.trim(),
       message: cause.message,
-      hint: hintFor(cause),
+      error: cause,
     };
   }
-  return { code: "unexpected", message: String(cause), hint: null };
+  return { code: "unexpected", message: String(cause), error: null };
 }
 
 const STAGES = [
@@ -182,7 +184,7 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
     const address = `${owner}/${repo}${gitRef ? `/tree/${gitRef}` : ""}`;
     const parsed = parseGitHubRepo(address);
     if (!parsed.ok) {
-      setFailure({ code: "invalid_repository", message: parsed.error, hint: null });
+      setFailure({ code: "invalid_repository", message: parsed.error, error: null });
       return;
     }
     const run = async () => {
@@ -204,6 +206,12 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
 
   const again = () => setAttempt((n) => n + 1);
   const state = failure ? "error" : result ? "done" : "scanning";
+  const { health, error: unreachable } = useWorkerHealth(Boolean(failure?.error));
+  // Held until the mode is known, so the wrong advice never shows first.
+  const hint =
+    failure?.error && (HOSTED || health || unreachable)
+      ? hintFor(failure.error, publicOnly(health, HOSTED))
+      : null;
 
   return (
     <div className="mx-auto min-h-[60vh] max-w-7xl px-4 py-8 sm:px-6">
@@ -242,8 +250,8 @@ export function ScanView({ owner, repo, gitRef }: { owner: string; repo: string;
             <div role="alert" className="rounded-md border border-block bg-surface p-4">
               <p className="font-mono text-xs text-block-text">{failure.code}</p>
               <p className="mt-1 text-sm break-words">{failure.message}</p>
-              {failure.hint && (
-                <p className="mt-2 max-w-prose text-sm break-words text-muted">{failure.hint}</p>
+              {hint && (
+                <p className="mt-2 max-w-prose text-sm break-words text-muted">{hint}</p>
               )}
               <button
                 type="button"

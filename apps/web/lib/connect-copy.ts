@@ -26,3 +26,18 @@ export function privateNote(onlyPublic: boolean): string {
     ? "Private — not scanned here. Run tenon scan . in a local clone."
     : "Private — requires GITHUB_TOKEN on worker or local tenon scan";
 }
+
+/** What to try when GitHub would not hand a repository over. */
+export function accessHint(
+  code: "github_not_found" | "github_forbidden",
+  onlyPublic: boolean,
+): string {
+  const local = "or clone the repository and run tenon scan . on your machine";
+  if (onlyPublic) {
+    const lead = code === "github_not_found" ? "Check the spelling." : "GitHub refused this one.";
+    return `${lead} The hosted scanner only scans public repositories: for a private one, run tenon scan . locally in a clone.`;
+  }
+  return code === "github_not_found"
+    ? `Check the spelling. If the repository is private, set GITHUB_TOKEN where tenon-worker runs and restart it, ${local}.`
+    : `The worker's token is not allowed to read this repository. Private and SSO-protected repositories need a token with access, ${local}.`;
+}

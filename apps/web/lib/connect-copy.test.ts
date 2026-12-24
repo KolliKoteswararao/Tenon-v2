@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { privateNote, publicOnly, workerStatus } from "./connect-copy.ts";
+import { accessHint, privateNote, publicOnly, workerStatus } from "./connect-copy.ts";
 
 const token = { github_token: true, public_only: false };
 const narrow = { github_token: true, public_only: true };
@@ -39,4 +39,15 @@ test("an older worker that does not say is read as before", () => {
   assert.match(workerStatus({ github_token: true }, false), /will scan/);
   assert.equal(publicOnly({ github_token: true }, false), false);
   assert.equal(publicOnly(null, false), false);
+});
+
+test("the scan page suggests a token only where one would help", () => {
+  assert.match(accessHint("github_not_found", false), /set GITHUB_TOKEN/);
+  assert.match(accessHint("github_forbidden", false), /need a token with access/);
+  for (const code of ["github_not_found", "github_forbidden"] as const) {
+    const hint = accessHint(code, true);
+    assert.doesNotMatch(hint, /token/i);
+    assert.match(hint, /only scans public repositories/);
+    assert.match(hint, /run tenon scan \./);
+  }
 });
