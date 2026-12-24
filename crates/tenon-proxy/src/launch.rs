@@ -22,7 +22,7 @@ use crate::transport::{self, Link, ShieldIdentity};
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `server/discover` may go unanswered before `initialize` is tried
 /// as well: some older servers ignore what arrives before it.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSED: &str = "the server closed the connection";
 
 #[derive(Debug, Clone)]

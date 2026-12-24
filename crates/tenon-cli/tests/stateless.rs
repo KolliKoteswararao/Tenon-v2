@@ -236,13 +236,26 @@ async fn a_2025_11_25_server_works_locked_in_audit_and_enforce() {
 async fn lock_still_greets_a_server_that_ignores_requests_before_initialize() {
     let dir = tempfile::tempdir().unwrap();
     configure(dir.path(), &["legacy.cjs", "2025-06-18", "silent"]);
+    let started = std::time::Instant::now();
     lock_and_check(dir.path()).await;
+    // `lock` and `diff` each wait out the probe once.
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_still_greets_a_server_that_exits_on_requests_before_initialize() {
     let dir = tempfile::tempdir().unwrap();
     configure(dir.path(), &["legacy.cjs", "2025-06-18", "exit"]);
+    lock_and_check(dir.path()).await;
+}
+
+/// Slower to start than `lock` waits before also trying `initialize`, as a
+/// first `npx` run can be. Its late answer must still count.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_still_greets_a_slow_stateless_server_the_new_way() {
+    let dir = tempfile::tempdir().unwrap();
+    configure(dir.path(), &["stateless.cjs", "5000"]);
     lock_and_check(dir.path()).await;
 }
 

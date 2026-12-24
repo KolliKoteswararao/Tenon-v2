@@ -1,5 +1,6 @@
 // A stdio MCP server that speaks only 2026-07-28: no `initialize`, and every
 // request must carry its protocol version and capabilities in `_meta`.
+// argv[2]: how many milliseconds late it starts reading.
 const readline = require('node:readline');
 
 const tools = [
@@ -13,7 +14,7 @@ const fail = (id, code, message) => send({ id, error: { code, message } });
 const cache = { ttlMs: 1000, cacheScope: 'public' };
 
 process.stderr.write('stateless mock server started\n');
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
+const lines = () => readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
   if (method === 'initialize') return fail(id, -32601, 'initialize is not supported');
@@ -34,3 +35,4 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     fail(id, -32601, 'method not found');
   }
 });
+setTimeout(lines, Number(process.argv[2] ?? 0));
