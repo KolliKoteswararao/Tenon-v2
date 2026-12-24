@@ -136,7 +136,8 @@ your agent runs.
 | `TENON_OPERATOR_TOKEN` | A long random string. Reads results not confirmed public. |
 | `TENON_WORKER_ALLOWED_HOSTS` | The worker's host name, such as `tenon-worker.fly.dev` |
 | `TENON_WORKER_ORIGINS` | The web app's origin, such as `https://your-app.vercel.app` |
-| `GITHUB_TOKEN` | Leave unset for a public site, see below |
+| `GITHUB_TOKEN` | Unset, or a public-only token with the flag below |
+| `TENON_GITHUB_PUBLIC_ONLY` | `false` (default) or `true`, see below |
 | `TENON_TRUST_PROXY` | `off` (default), `fly` or `xff`, see below |
 
 The worker allows 60 `POST` requests a minute per connecting address. Behind a
@@ -151,6 +152,23 @@ With `GITHUB_TOKEN` set on a networked worker, only a request carrying the
 operator token may scan, and the web app does not send it. Without it, scans
 work for public repositories at GitHub's 60 requests an hour, shared by all
 visitors.
+
+**A token on a public site (5,000 requests an hour).** Create a fine-grained
+personal access token with repository access set to *Public repositories
+(read-only)* and no other permission, and set it together with
+`TENON_GITHUB_PUBLIC_ONLY=true` (exactly `true`). The worker then starts on a
+networked address without an operator token, and any visitor may scan. It asks
+GitHub about each repository first, and one that is not public gets the same 404
+as one that does not exist. Still create the token that narrow: the worker cannot
+see what a token may read. With a token every downloaded file is an API request,
+plus about three per scan, so a repository at the 150-file limit costs about 153
+of the 5,000.
+
+On Fly.io:
+
+```powershell
+fly secrets set TENON_GITHUB_PUBLIC_ONLY=true GITHUB_TOKEN=<public-read-only-token>
+```
 
 The image listens on `0.0.0.0:8788` and does not terminate TLS.
 

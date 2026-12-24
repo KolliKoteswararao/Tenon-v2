@@ -26,6 +26,10 @@ pub struct Repo {
     pub bad_tree: Option<&'static str>,
     /// Fail only content downloads.
     pub fail_blobs: bool,
+    /// Bodies for successive metadata requests, the last one repeating. Empty
+    /// means the repository has no metadata to give.
+    pub metadata: Vec<&'static str>,
+    pub metadata_asked: AtomicUsize,
     pub requests: Mutex<Vec<String>>,
     pub authorization: Mutex<Vec<Option<String>>>,
     pub in_flight: AtomicUsize,
@@ -63,6 +67,11 @@ async fn answer(State(repo): State<Arc<Repo>>, uri: Uri, headers: HeaderMap) -> 
     };
     if let Some((status, message, extra)) = &repo.fail {
         return refused(*status, message, extra);
+    }
+    // `/repos/{owner}/{repo}` and nothing after it.
+    if !repo.metadata.is_empty() && path.starts_with("/repos/") && path.split('/').count() == 4 {
+        let asked = repo.metadata_asked.fetch_add(1, Ordering::SeqCst);
+        return repo.metadata[asked.min(repo.metadata.len() - 1)].into_response();
     }
     if path.contains("/git/trees/") {
         if let Some(body) = repo.bad_tree {

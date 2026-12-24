@@ -21,6 +21,7 @@ const MAX_FILE_BYTES: u64 = 1_000_000;
 /// All the files of one scan together.
 const MAX_SCAN_BYTES: u64 = 20 * 1_000_000;
 const MAX_TREE_BYTES: u64 = 32 * 1_000_000;
+const MAX_METADATA_BYTES: u64 = 1_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitHubError {
@@ -170,6 +171,7 @@ pub struct GitHub {
     api: Url,
     raw: Url,
     token: Option<String>,
+    public_only: bool,
 }
 
 impl GitHub {
@@ -192,11 +194,23 @@ impl GitHub {
             api: Url::parse(api).map_err(|e| network(&e))?,
             raw: Url::parse(raw).map_err(|e| network(&e))?,
             token: token.filter(|t| !t.trim().is_empty()),
+            public_only: false,
         })
     }
 
     pub fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    /// With `on`, a repository is read only if GitHub calls it public, so the
+    /// token may be spent for callers who must not see what else it can read.
+    pub fn public_only(mut self, on: bool) -> Self {
+        self.public_only = on;
+        self
+    }
+
+    pub fn is_public_only(&self) -> bool {
+        self.public_only
     }
 
     fn url<'a>(base: &Url, segments: impl IntoIterator<Item = &'a str>) -> Url {
@@ -226,10 +240,14 @@ impl GitHub {
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.text().await.unwrap_or_default();
-        let message = serde_json::from_str::<serde_json::Value>(&body)
+        let mut message = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v["message"].as_str().map(str::to_string))
             .unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_string());
+        // An answer that quotes the request must not carry the token onward.
+        if let Some(token) = &self.token {
+            message = message.replace(token.trim(), "[redacted]");
+        }
         let message: String = message.chars().take(300).collect();
         let limited = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
@@ -324,22 +342,26 @@ impl GitHub {
         })
     }
 
+    /// What the repository's own metadata says. Anything but a plain
+    /// `"private": false` counts as private.
+    async fn says_public(&self, target: &RepoRef, what: &str) -> Result<bool, GitHubError> {
+        let url = Self::url(&self.api, ["repos", &target.owner, &target.repo]);
+        let response = self.get(url, "application/vnd.github+json", what).await?;
+        let body = read_capped(response, MAX_METADATA_BYTES)
+            .await?
+            .unwrap_or_default();
+        Ok(serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|v| v["private"] == false))
+    }
+
     /// Whether the public directory may name this repository. Without a token
     /// GitHub only ever served public ones. With one, the repository says so
     /// itself, and any doubt means no.
     pub async fn is_public(&self, target: &RepoRef) -> bool {
-        if self.token.is_none() {
-            return true;
-        }
-        let url = Self::url(&self.api, ["repos", &target.owner, &target.repo]);
-        let Ok(response) = self
-            .get(url, "application/vnd.github+json", "visibility")
-            .await
-        else {
-            return false;
-        };
-        let body = response.text().await.unwrap_or_default();
-        serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["private"] == false)
+        self.token.is_none()
+            || self
+                .says_public(target, "visibility")
+                .await
+                .unwrap_or(false)
     }
 
     pub async fn fetch(
@@ -352,6 +374,11 @@ impl GitHub {
             what.push_str(&format!(" at `{git_ref}`"));
         }
         progress(Progress::Listing);
+        // A private repository is refused as a missing one, before a single
+        // name is listed. Without a token GitHub serves only public ones.
+        if self.public_only && self.token.is_some() && !self.says_public(target, &what).await? {
+            return Err(GitHubError::NotFound(what));
+        }
         let tree = self.tree(target, &what).await?;
         let tree_truncated = tree.truncated;
 

@@ -214,11 +214,21 @@ it. The check protects against web pages, not against local programs.
 
 - The worker has no user accounts. One `TENON_OPERATOR_TOKEN` reads results not
   confirmed public and, on a network address with `GITHUB_TOKEN` set, is needed
-  to scan; the worker will not start there without it. On loopback, any local
-  program can scan what `GITHUB_TOKEN` can read.
+  to scan; the worker will not start there without it, unless
+  `TENON_GITHUB_PUBLIC_ONLY=true`. On loopback, any local program can scan what
+  `GITHUB_TOKEN` can read.
+- `TENON_GITHUB_PUBLIC_ONLY=true` lifts that rule. The worker then reads a
+  repository only if GitHub's metadata says `"private": false`, answers 404
+  otherwise, and stores nothing it cannot confirm is public. It cannot see what
+  the token is scoped to, so this check is a second barrier: scope the token to
+  public repositories, read-only. Anyone who can reach the worker spends the
+  token's quota. The per-address request limit and the cap on concurrent scans
+  are the only brakes, and a caller with many addresses gets past the first. A
+  repository made private later keeps a report already stored and listed, until
+  it ages out of the 1,000-scan cache or the cache file is deleted.
 - The web app does not send the operator token, so it cannot reopen a private
   repository's stored result, and it cannot scan on a networked worker that has
-  `GITHUB_TOKEN` set.
+  `GITHUB_TOKEN` set and the flag off.
 - A hosted build (`NEXT_PUBLIC_TENON_MODE=hosted`) has no live telemetry,
   approvals or config inventory. Its worker is shared by every visitor.
 - The Content Security Policy allows inline scripts (Next.js needs them without a
@@ -275,7 +285,8 @@ line is what the code does now; the limits above still apply.
 **Batch 2: scanner and worker**
 
 - C2 Private results need the operator token, and a networked worker with
-  `GITHUB_TOKEN` will not start without one.
+  `GITHUB_TOKEN` will not start without one (or, added later, without
+  `TENON_GITHUB_PUBLIC_ONLY=true`, which refuses private repositories).
 - C3, M3 Lexer and rule bypasses closed and the known false positives removed;
   a critical finding caps the grade.
 - H9 Scan concurrency, size and rate limits; simulated receipts are not stored.

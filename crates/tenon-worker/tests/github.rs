@@ -135,6 +135,31 @@ async fn rate_limit_and_plain_403_are_told_apart() {
 }
 
 #[tokio::test]
+async fn an_error_never_repeats_the_token() {
+    for status in [403, 422] {
+        let mock = Repo {
+            fail: Some((
+                status,
+                "bad credential s3cret-t0ken for this request",
+                vec![],
+            )),
+            ..Repo::default()
+        };
+        let error = fetch(mock, Some("s3cret-t0ken")).await.0.unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("s3cret-t0ken"), "{shown}");
+        assert!(shown.contains("bad credential [redacted]"), "{shown}");
+    }
+    // A token that cannot be a header is not quoted either.
+    let error = fetch(Repo::default(), Some("s3cret\nt0ken"))
+        .await
+        .0
+        .unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
+#[tokio::test]
 async fn a_failed_download_fails_the_scan_instead_of_shrinking_it() {
     let mock = Repo {
         fail_blobs: true,

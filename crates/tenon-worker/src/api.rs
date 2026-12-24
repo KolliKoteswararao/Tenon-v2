@@ -161,9 +161,14 @@ impl AppState {
         }
     }
 
-    /// On a public worker holding a GitHub token, only the operator may spend it.
+    /// On a public worker holding a GitHub token, only the operator may spend
+    /// it, unless the worker reads public repositories only.
     pub(crate) fn may_scan(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        if self.public_bind && self.github.has_token() && !self.is_operator(headers) {
+        if self.public_bind
+            && self.github.has_token()
+            && !self.github.is_public_only()
+            && !self.is_operator(headers)
+        {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "operator_required",

@@ -242,8 +242,11 @@ pub(crate) async fn stream(
                     // Only the default branch answers `GET /v1/scans`.
                     if target.git_ref.is_none() {
                         let public = state.github.is_public(&target).await;
+                        // Public-only mode keeps nothing it cannot confirm.
                         // A full disk must not fail a scan that succeeded.
-                        if let Err(error) = state.cache.put(&payload, public) {
+                        if (public || !state.github.is_public_only())
+                            && let Err(error) = state.cache.put(&payload, public)
+                        {
                             eprintln!("tenon-worker: scan {name} not cached: {error}");
                         }
                     }

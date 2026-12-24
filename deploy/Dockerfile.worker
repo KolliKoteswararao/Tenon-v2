@@ -3,6 +3,8 @@
 # Run it (a GITHUB_TOKEN is refused without TENON_OPERATOR_TOKEN):
 #   docker run -p 127.0.0.1:8788:8788 -v tenon-worker:/var/lib/tenon \
 #     -e GITHUB_TOKEN -e TENON_OPERATOR_TOKEN tenon-worker
+# For a public site, a token limited to public repositories needs no operator
+# token when TENON_GITHUB_PUBLIC_ONLY=true (pass -e for both variables).
 # A name other than 127.0.0.1 or localhost must be listed in
 # TENON_WORKER_ALLOWED_HOSTS.
 # Base images are pinned by digest; bump the tag and digest together.

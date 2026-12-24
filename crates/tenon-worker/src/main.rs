@@ -31,18 +31,30 @@ async fn run() -> Result<(), String> {
     }
     let operator_token = variable("TENON_OPERATOR_TOKEN");
     let trust_proxy = TrustProxy::parse(variable("TENON_TRUST_PROXY").as_deref())?;
+    // Exactly `true`: a typo must leave the guard below in place.
+    let public_only = variable("TENON_GITHUB_PUBLIC_ONLY").as_deref() == Some("true");
+    let github = GitHub::new(token)
+        .map_err(|e| e.to_string())?
+        .public_only(public_only);
+    // The guard is for a token that could show a caller private code. A
+    // public-only worker refuses private repositories itself.
     check_exposure(
         address,
-        token.is_some(),
+        github.has_token() && !github.is_public_only(),
         operator_token.is_some(),
         trust_proxy,
     )?;
+    if github.has_token() && github.is_public_only() {
+        eprintln!(
+            "tenon-worker: TENON_GITHUB_PUBLIC_ONLY is on: private repositories are refused, and any caller may spend the GITHUB_TOKEN quota"
+        );
+    }
     let ingest_tokens = list("TENON_INGEST_TOKEN_SHA256").unwrap_or_default();
     if ingest_tokens.is_empty() {
         eprintln!("tenon-worker: TENON_INGEST_TOKEN_SHA256 is not set: /v1/ingest is off");
     }
     let state = AppState::new(Settings {
-        github: GitHub::new(token).map_err(|e| e.to_string())?,
+        github,
         data_dir: variable("TENON_WORKER_DATA_DIR")
             .map_or_else(|| PathBuf::from(".tenon/worker"), PathBuf::from),
         cache_path: variable("TENON_WORKER_DB")
