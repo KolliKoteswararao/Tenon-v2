@@ -1,0 +1,26 @@
+[
+  {
+    "title": "Stop it before. Undo it after.",
+    "say": "Last time I built an undo button for AI agents. Tenon also stops the risky move before it happens."
+  },
+  {
+    "title": "The agent reads a customer email",
+    "say": "Here my agent reads a customer email. Buried in it is a polite request: raise the refund limit."
+  },
+  {
+    "title": "It tries to do what the email asked",
+    "say": "The agent goes to do it. Tenon holds the change and shows me what would happen: five thousand becomes five hundred thousand."
+  },
+  {
+    "title": "The file never changed",
+    "say": "I kill the session, and the file never changes."
+  },
+  {
+    "title": "Second case: it wipes the file",
+    "say": "Next, the agent wipes my settings file. One command, tenon undo, and everything is back."
+  },
+  {
+    "title": "No AI judging AI",
+    "say": "No AI judging AI. Just fixed rules, a few milliseconds per call. And it's open source."
+  }
+]

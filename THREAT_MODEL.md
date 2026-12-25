@@ -54,8 +54,10 @@ idea. That question goes to a person (`HOLD`).
 | Signing a 4 KB request | 0.05 ms | 0.1 ms |
 | Writing the signed receipt to SQLite, with fsync | 1.5 ms | 2.9 ms |
 
-In short: about 1.1 ms for the policy check, and about 2.6 ms end to end for an
-allowed, path-bearing call including its signed receipt in SQLite. Path
+In short: about 1.1 ms for the policy check, and about 2.6 ms of Tenon's own work
+for an allowed, path-bearing call including its signed receipt in SQLite. Seen
+from the client, `tenon proxy` in front of a local stdio server added 4.0 to
+4.6 ms per call (p50, five runs), which includes the two extra pipe hops. Path
 resolution and fsync are filesystem costs and differ by platform. No step calls
 a model or the network.
 

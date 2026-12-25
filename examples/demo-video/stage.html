@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en" class="__HTML_CLASS__">
+<head>
+<meta charset="utf-8">
+__STYLESHEETS__
+<style>
+  :root { --paper:#F7F6F2; --surface:#FFFFFF; --ink:#17181A; --muted:#5C5F66; --line:rgba(23,24,26,.16);
+          --obsidian:#090A0C; --forest:#157F4A; --amber:#B45309; --vermilion:#D94414;
+          --serif:var(--font-instrument), serif; --sans:var(--font-geist), sans-serif; --mono:var(--font-jetbrains), monospace; }
+  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:var(--paper); color:var(--ink);
+               font-family:var(--sans); font-variant-numeric:tabular-nums; }
+  #view { position:absolute; inset:0 0 104px 0; overflow:hidden; }
+  #caption { position:absolute; left:0; right:0; bottom:0; height:103px; border-top:1px solid var(--line); background:var(--paper);
+             display:flex; align-items:center; justify-content:center; }
+  #caption p { margin:0; max-width:1190px; text-align:center; font-size:31px; line-height:1.3; text-wrap:balance; }
+  h1, h2 { font-family:var(--serif); font-weight:400; margin:0; letter-spacing:0; }
+
+  .head { position:absolute; left:48px; right:48px; top:30px; display:flex; align-items:center; justify-content:space-between; }
+  .head h2 { font-size:46px; line-height:1.1; }
+  .chip { font-family:var(--mono); font-size:22px; padding:6px 16px; border:2px solid currentColor; border-radius:4px; }
+  .green { color:var(--forest); } .amber { color:var(--amber); } .red { color:var(--vermilion); }
+
+  .panel { position:absolute; top:112px; bottom:28px; border-radius:6px; box-sizing:border-box; }
+  .agent { left:48px; width:720px; background:var(--obsidian); color:#F2F2F0; padding:18px 24px; }
+  .disk  { left:792px; right:48px; background:var(--surface); border:1px solid var(--line); padding:18px 24px; }
+  .who { font-size:19px; color:#9DA1A8; margin:0 0 12px; }
+  .disk .who { color:var(--muted); }
+  .log p { margin:0 0 5px; font-family:var(--mono); font-size:20px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .log .call { color:#FFFFFF; font-weight:600; margin-top:10px; }
+  .log .out { color:#B9BDC4; }
+  .log .mark { color:#FFD9A0; background:rgba(180,83,9,.36); padding:2px 8px; margin-left:-8px; border-left:3px solid #F59E0B; }
+  .log .hold { color:#FFC266; font-weight:600; font-size:22px; }
+  .log .stop { color:#FF9A73; font-weight:600; font-size:22px; }
+  .log .ok { color:#6EE7A8; }
+  .log .why { font-family:var(--sans); font-size:19px; color:#F7F6F2; margin:12px 0 4px; padding-left:12px;
+              border-left:3px solid rgba(247,246,242,.55); }
+  .big { font-family:var(--mono); font-size:76px; line-height:1.1; margin:0; }
+  .label { font-family:var(--mono); font-size:18px; color:var(--muted); margin:0 0 6px; }
+  .note { font-size:24px; font-weight:600; margin:10px 0 16px; }
+  pre { margin:0; padding-top:14px; border-top:1px solid var(--line); font-family:var(--mono); font-size:16.5px; line-height:1.6;
+        white-space:pre-wrap; overflow-wrap:anywhere; }
+
+  .hero { position:absolute; left:80px; right:80px; top:74px; }
+  .hero h1 { font-size:86px; line-height:1.05; }
+  .hero > p { font-size:28px; color:var(--muted); margin:18px 0 0; }
+  .wire { display:flex; align-items:center; margin-top:92px; }
+  .node { border:1px solid var(--line); background:var(--surface); border-radius:6px; padding:22px 26px; width:250px; box-sizing:border-box; }
+  .node b { display:block; font-size:28px; font-weight:600; }
+  .node span { display:block; font-size:18px; color:var(--muted); margin-top:6px; }
+  .node.gate { background:var(--obsidian); color:#F7F6F2; border-color:var(--obsidian); width:310px; }
+  .node.gate span { color:#B9BDC4; }
+  .beam { flex:1; height:2px; background:var(--line); position:relative; }
+  .beam.lit { background:var(--forest); height:3px; }
+
+  .facts { margin-top:34px; border-top:1px solid var(--line); }
+  .facts p { margin:0; padding:15px 0; border-bottom:1px solid var(--line); font-size:28px; }
+  .url { font-family:var(--mono); font-size:28px !important; }
+
+  .shot img { position:absolute; left:0; top:0; width:1280px; height:616px; transform-origin:0 0; }
+  .pointer { position:absolute; width:30px; height:30px; }
+  .ring { position:absolute; width:46px; height:46px; margin:-23px 0 0 -23px; border-radius:50%; border:3px solid var(--vermilion); }
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="caption"><p></p></div>
+<script>
+  const view = document.getElementById('view');
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const add = (parent, ...nodes) => (parent.append(...nodes), parent);
+
+  const scenes = {
+    title({ lit }) {
+      const hero = el('div', 'hero');
+      const wire = el('div', 'wire');
+      const node = (name, what, extra = '') => add(el('div', `node ${extra}`), el('b', '', name), el('span', '', what));
+      const beam = (on) => el('div', on ? 'beam lit' : 'beam');
+      add(wire, node('AI agent', 'reads and acts'), beam(lit >= 1), node('Tenon', 'checks every tool call', 'gate'),
+          beam(lit >= 2), node('Your tools', 'files, email, APIs'));
+      add(hero, el('h1', '', 'Stop it before. Undo it after.'),
+          el('p', '', 'Tenon sits between an AI agent and the tools it can use.'), wire);
+      return [hero];
+    },
+    run({ title, chip, log, file }) {
+      const head = add(el('div', 'head'), el('h2', '', title), el('span', `chip ${chip.tone}`, chip.text));
+      const lines = add(el('div', 'log'), ...log.map((line) => el('p', line.tone, line.text)));
+      const agent = add(el('div', 'panel agent'), el('p', 'who', 'What the agent does'), lines);
+      const disk = add(el('div', 'panel disk'), el('p', 'who', 'config.json on disk, right now'),
+          el('p', 'label', 'refund_limit'), el('p', `big ${file.tone}`, file.big),
+          el('p', `note ${file.tone}`, file.note), el('pre', '', file.text.trimEnd()));
+      return [head, agent, disk];
+    },
+    shot({ src, at, cursor }) {
+      const box = el('div', 'shot');
+      const image = el('img');
+      image.src = src;
+      const scale = 1280 / at.w;
+      image.style.transform = `scale(${scale}) translate(${-at.x}px, ${-at.y}px)`;
+      box.append(image);
+      if (cursor) {
+        const x = (cursor.x - at.x) * scale;
+        const y = (cursor.y - at.y) * scale;
+        if (cursor.down) {
+          const ring = el('div', 'ring');
+          ring.style.cssText = `left:${x}px;top:${y}px`;
+          box.append(ring);
+        }
+        const pointer = el('div', 'pointer');
+        pointer.style.cssText = `left:${x}px;top:${y}px`;
+        pointer.innerHTML = '<svg viewBox="0 0 24 24" width="30" height="30"><path d="M3 2l7.5 19 2.6-7.9 7.9-2.6z" fill="#090A0C" stroke="#fff" stroke-width="1.6"/></svg>';
+        box.append(pointer);
+      }
+      return [box];
+    },
+    end() {
+      const hero = el('div', 'hero');
+      const facts = add(el('div', 'facts'),
+          el('p', '', 'Fixed rules decide, the same way every time.'),
+          el('p', '', 'About 4–5 ms added per tool call, measured on my laptop.'),
+          el('p', '', 'Stopping needs enforce mode. Undo works in both modes.'),
+          el('p', 'url', 'github.com/KolliKoteswararao/Tenon-v2'));
+      add(hero, el('h1', '', 'No AI judging AI.'), el('p', '', 'Open source, Apache 2.0.'), facts);
+      return [hero];
+    },
+  };
+
+  window.render = async (state) => {
+    view.replaceChildren(...scenes[state.kind](state));
+    document.querySelector('#caption p').textContent = state.caption;
+    await Promise.all([...document.images].map((image) => image.decode()));
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "name": "tenon-demo-video",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2.5.0"
+  }
+}

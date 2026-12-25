@@ -2,8 +2,9 @@
 
 Deterministic security for Model Context Protocol traffic: a static OWASP
 scanner, a client proxy (`tenon proxy`), a server shield (`tenon shield`) and a
-web app. No model sits in the security path. A policy check takes about 1.1 ms;
-an allowed call with its signed SQLite receipt about 2.6 ms end to end.
+web app. No model sits in the security path. A policy check takes about 1.1 ms.
+In front of a local stdio server, `tenon proxy` adds about 4 to 5 ms to an
+allowed call, its signed SQLite receipt included (one Windows 11 laptop).
 
 Read [THREAT_MODEL.md](THREAT_MODEL.md) before relying on any of it.
 
