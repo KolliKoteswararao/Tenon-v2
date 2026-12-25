@@ -29,6 +29,10 @@ pub enum GitHubError {
         "GitHub returned 404 for {0}: it does not exist, or it is private and GITHUB_TOKEN cannot read it"
     )]
     NotFound(String),
+    /// The same answer from a public-only worker, which refuses private
+    /// repositories on purpose and tells its callers nothing about its token.
+    #[error("GitHub has nothing public at {0}")]
+    NotPublic(String),
     #[error("GitHub rate limit reached (HTTP {status}): {message}. {advice}")]
     RateLimited {
         status: u16,
@@ -46,7 +50,7 @@ impl GitHubError {
     /// The status to answer with: GitHub's own, where it sent one.
     pub fn status(&self) -> u16 {
         match self {
-            Self::NotFound(_) => 404,
+            Self::NotFound(_) | Self::NotPublic(_) => 404,
             Self::RateLimited { status, .. } | Self::Refused { status, .. } => *status,
             Self::Network(_) => 502,
         }
@@ -54,7 +58,7 @@ impl GitHubError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotFound(_) => "github_not_found",
+            Self::NotFound(_) | Self::NotPublic(_) => "github_not_found",
             Self::RateLimited { .. } => "github_rate_limited",
             Self::Refused { status: 401, .. } => "github_bad_token",
             Self::Refused { status: 403, .. } => "github_forbidden",
@@ -388,6 +392,19 @@ impl GitHub {
     }
 
     pub async fn fetch(
+        &self,
+        target: &RepoRef,
+        progress: &(dyn Fn(Progress) + Send + Sync),
+    ) -> Result<Snapshot, GitHubError> {
+        match self.snapshot(target, progress).await {
+            Err(GitHubError::NotFound(what)) if self.public_only => {
+                Err(GitHubError::NotPublic(what))
+            }
+            other => other,
+        }
+    }
+
+    async fn snapshot(
         &self,
         target: &RepoRef,
         progress: &(dyn Fn(Progress) + Send + Sync),

@@ -255,3 +255,31 @@ async fn a_repository_made_private_during_its_scan_is_not_stored() {
     assert_eq!(worker.scan().await.0, "result");
     assert_eq!(worker.stored(), 0);
 }
+
+#[tokio::test]
+async fn a_refusal_does_not_mention_the_workers_token() {
+    let missing = Repo {
+        fail: Some((404, "Not Found", vec![])),
+        ..Repo::default()
+    };
+    for mock in [missing, with_metadata(&[PRIVATE])] {
+        let worker = public_only(mock).await;
+        let (_, body) = worker.scan().await;
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("octo/repo"), "{message}");
+        assert!(!message.to_ascii_lowercase().contains("token"), "{message}");
+    }
+
+    // Nor does the refusal of an address that carries a credential.
+    let worker = public_only(source()).await;
+    let response = Client::new()
+        .post(format!("{}/v1/scan/stream", worker.base))
+        .body(json!({"repo": "https://someone:hunter2@github.com/octo/repo"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("GITHUB_TOKEN"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}

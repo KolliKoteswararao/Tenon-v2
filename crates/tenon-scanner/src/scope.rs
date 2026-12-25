@@ -383,6 +383,11 @@ impl<'a, 's> Facts<'a, 's> {
                 .is_some_and(|f| any_within(&self.auth, &(f.start..f.end)))
     }
 
+    /// Whether the file registers anything a caller can invoke.
+    pub fn has_handlers(&self) -> bool {
+        !self.handlers.is_empty()
+    }
+
     pub fn in_handler(&self, offset: usize) -> bool {
         self.handlers.iter().any(|h| h.contains(&offset))
     }
@@ -534,7 +539,12 @@ impl<'a, 's> Facts<'a, 's> {
                 || (matches!(name, "path" | "os" | "process" | "sys") && next == Some(b'.'))
                 || (argv && name == "argv")
                 || (meta && matches!(name, "import" | "meta" | "url"));
-            if fixed {
+            // The running program's own number, not something it was told.
+            let own_id = matches!(name, "pid" | "ppid")
+                && code[..start].strip_suffix("process.").is_some_and(|head| {
+                    !head.ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c))
+                });
+            if fixed || own_id {
                 continue;
             }
             match self.origin(name, at, depth + 1)? {

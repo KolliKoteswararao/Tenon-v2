@@ -183,3 +183,188 @@ fn warning_against_an_override_is_not_an_override() {
         fires("TENON-POISON-02", "src/a.ts", &tool(text));
     }
 }
+
+// ---- Found on real repositories: modelcontextprotocol/servers,
+// makenotion/notion-mcp-server and upstash/context7. ----
+
+/// `package.json` text with one dependency per line.
+fn manifest(head: &str, dependencies: &[(&str, &str)]) -> String {
+    let listed: Vec<String> = dependencies
+        .iter()
+        .map(|(name, version)| format!("    \"{name}\": \"{version}\""))
+        .collect();
+    format!(
+        "{{\n  {head},\n  \"dependencies\": {{\n{}\n  }}\n}}\n",
+        listed.join(",\n")
+    )
+}
+
+fn member(name: &str) -> String {
+    format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\"\n}}\n")
+}
+
+#[test]
+fn a_workspace_package_is_not_a_mutable_dependency() {
+    let files = member("@acme/files");
+    let memory = manifest("\"name\": \"@acme/memory\"", &[("@acme/files", "*")]);
+    for head in [
+        r#""workspaces": ["src/*"]"#,
+        r#""workspaces": {"packages": ["./src/*"]}"#,
+        r#""workspaces": ["src/**"]"#,
+        r#""workspaces": ["src/files", "src/memory"]"#,
+    ] {
+        // `left-pad` is on line 5: the only one that comes from the registry.
+        let root = manifest(head, &[("@acme/files", "*"), ("left-pad", "*")]);
+        let report = scan(&[
+            ("package.json", &root),
+            ("src/files/package.json", &files),
+            ("src/memory/package.json", &memory),
+        ]);
+        let found: Vec<(&str, usize)> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "TENON-SUPPLY-04")
+            .map(|f| (f.file.as_str(), f.line))
+            .collect();
+        assert_eq!(found, [("package.json", 5)], "{head}");
+    }
+}
+
+#[test]
+fn only_a_declared_workspace_member_is_local() {
+    let files = member("@acme/files");
+    // Outside the patterns, excluded from them, or no workspaces at all: the
+    // name comes from the registry.
+    for (head, version) in [
+        (r#""workspaces": ["packages/*"]"#, "*"),
+        (r#""workspaces": ["src/*", "!src/files"]"#, "*"),
+        (r#""private": true"#, "*"),
+        // A tag is looked up in the registry even inside a workspace.
+        (r#""workspaces": ["src/*"]"#, "latest"),
+    ] {
+        let root = manifest(head, &[("@acme/files", version)]);
+        let report = scan(&[("package.json", &root), ("src/files/package.json", &files)]);
+        assert_eq!(lines(&report, "TENON-SUPPLY-04"), [4], "{head} {version}");
+    }
+}
+
+const CLIENT_ONLY: &str = "import {\n  Client,\n} from \"@modelcontextprotocol/client\";\nimport { StdioClientTransport } from \"@modelcontextprotocol/client/stdio\";\n";
+const LISTS_A_FOLDER: &str = "import { readdirSync } from \"node:fs\";\nexport function findUnlisted(srcDir) {\n  return readdirSync(srcDir);\n}\n";
+
+#[test]
+fn a_client_script_has_no_tool_for_a_caller_to_reach() {
+    let sdk = "import { Client } from \"@modelcontextprotocol/sdk/client/index.js\";\n";
+    for imports in [CLIENT_ONLY, sdk] {
+        silent(
+            "TENON-EXEC-03",
+            "scripts/smoke.mjs",
+            &format!("{imports}{LISTS_A_FOLDER}"),
+        );
+    }
+    // A server in the same file, a registered handler, or a model choosing the
+    // arguments makes it reachable.
+    fires(
+        "TENON-EXEC-03",
+        "src/agent.mjs",
+        &format!("import OpenAI from \"openai\";\n{CLIENT_ONLY}{LISTS_A_FOLDER}"),
+    );
+    fires(
+        "TENON-EXEC-03",
+        "src/a.mjs",
+        &format!("{CLIENT_ONLY}{MCP_TS}{LISTS_A_FOLDER}"),
+    );
+    fires(
+        "TENON-EXEC-03",
+        "src/a.mjs",
+        &format!("{CLIENT_ONLY}{LISTS_A_FOLDER}server.registerTool(\"ls\", {{}}, findUnlisted);\n"),
+    );
+}
+
+#[test]
+fn the_process_id_is_not_caller_input() {
+    let head = format!(
+        "{MCP_TS}import fs from 'node:fs'\nimport os from 'node:os'\nimport path from 'node:path'\n"
+    );
+    silent(
+        "TENON-EXEC-03",
+        "scripts/start-server.ts",
+        &format!(
+            "{head}async function start() {{\n  let authTokenFilePath: string | undefined\n  authTokenFilePath = path.join(os.tmpdir(), `.token-${{process.pid}}`)\n  fs.writeFileSync(authTokenFilePath, token, {{ mode: 0o600 }})\n}}\n"
+        ),
+    );
+    fires(
+        "TENON-EXEC-03",
+        "src/a.ts",
+        &format!(
+            "{head}server.tool(\"w\", async (args) => {{\n  const outPath = path.join(os.tmpdir(), `${{process.pid}}-${{args.name}}`)\n  fs.writeFileSync(outPath, args.body)\n}})\n"
+        ),
+    );
+}
+
+#[test]
+fn comparing_with_the_wildcard_address_is_not_binding_it() {
+    for body in [
+        "function shown(host) {\n  if (host === '0.0.0.0') {\n    return '127.0.0.1'\n  }\n  return host\n}",
+        "if (host !== \"0.0.0.0\") warn();",
+        "const wide = \"0.0.0.0\" === host;",
+        "switch (host) {\n  case \"0.0.0.0\": break;\n}",
+    ] {
+        silent("TENON-AUTH-02", "src/a.ts", &format!("{MCP_TS}{body}\n"));
+    }
+    silent(
+        "TENON-AUTH-02",
+        "s.py",
+        &format!("{MCP_PY}if host == \"0.0.0.0\":\n    host = \"127.0.0.1\"\n"),
+    );
+    for body in [
+        "const host = process.env.HOST || \"0.0.0.0\";",
+        "let host = \"0.0.0.0\";",
+        "app.listen(3000, open ? \"0.0.0.0\" : \"127.0.0.1\"); // host",
+    ] {
+        fires("TENON-AUTH-02", "src/a.ts", &format!("{MCP_TS}{body}\n"));
+    }
+}
+
+#[test]
+fn an_incoming_request_body_is_not_a_fetched_response() {
+    let upstream = "const upstream = await fetch(\"https://api.example.com/a\");\n";
+    for read in [
+        "const text = await request.text();",
+        "const text = await c.req.text();",
+        "const text = await req.clone().text();",
+    ] {
+        silent(
+            "TENON-POISON-03",
+            "src/a.ts",
+            &format!("{MCP_TS}{upstream}async function body(request: Request) {{\n  {read}\n}}\n"),
+        );
+    }
+    // A response that happens to be called `request` is still a response.
+    fires(
+        "TENON-POISON-03",
+        "src/a.ts",
+        &format!("{MCP_TS}const request = await fetch(args.url);\nreturn await request.text();\n"),
+    );
+}
+
+#[test]
+fn a_same_origin_asset_is_not_remote_content() {
+    for body in [
+        "iframe.srcdoc = await (await fetch(\"console.html\")).text();",
+        "const t = await fetch('/static/a.txt').then((r) => r.text());",
+    ] {
+        silent(
+            "TENON-POISON-03",
+            "ui/host.ts",
+            &format!("{MCP_TS}{body}\n"),
+        );
+    }
+    // Another host, a built address, or a client with its own base address.
+    for body in [
+        "const t = await (await fetch(\"//cdn.example.com/a\")).text();",
+        "const t = await (await fetch(\"/issues/\" + args.id)).text();",
+        "const t = await (await api.fetch(\"/issues\")).text();",
+    ] {
+        fires("TENON-POISON-03", "src/a.ts", &format!("{MCP_TS}{body}\n"));
+    }
+}

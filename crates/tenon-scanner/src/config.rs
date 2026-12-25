@@ -310,7 +310,103 @@ fn agent_settings(raw: &str, settings: &Value, out: &mut ConfigScan) {
     }
 }
 
-fn package_manifest(raw: &str, manifest: &Value, out: &mut ConfigScan) {
+/// The npm workspaces a repository declares. A dependency on one of its own
+/// packages comes from a sibling folder, not from the registry.
+#[derive(Default)]
+pub struct Workspaces {
+    /// Each declaring folder with its patterns.
+    roots: Vec<(String, Vec<String>)>,
+    /// Package name and the folder it lives in.
+    packages: Vec<(String, String)>,
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether `dir` is one of the folders the patterns of `root` name. Only a
+/// whole last segment may be a wildcard; anything cleverer matches nothing.
+fn is_member(root: &str, patterns: &[String], dir: &str) -> bool {
+    let relative = match root {
+        "" => Some(dir),
+        _ => dir.strip_prefix(root).and_then(|d| d.strip_prefix('/')),
+    };
+    let Some(relative) = relative.filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    let matches = |pattern: &str| {
+        let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+        let (base, last) = pattern.rsplit_once('/').unwrap_or(("", pattern));
+        match last {
+            "*" => folder(relative) == base,
+            "**" => {
+                base.is_empty()
+                    || relative
+                        .strip_prefix(base)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+            _ => relative == pattern,
+        }
+    };
+    let excluded = patterns
+        .iter()
+        .filter_map(|p| p.strip_prefix('!'))
+        .any(matches);
+    !excluded
+        && patterns
+            .iter()
+            .filter(|p| !p.starts_with('!'))
+            .any(|p| matches(p))
+}
+
+impl Workspaces {
+    /// Reads every `package.json`, given as `(path, content)`.
+    pub fn read<'a>(manifests: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut found = Self::default();
+        for (path, raw) in manifests {
+            let Ok(json) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{FEFF}')) else {
+                continue;
+            };
+            if let Some(name) = json["name"].as_str() {
+                found
+                    .packages
+                    .push((name.to_string(), folder(path).to_string()));
+            }
+            let declared = &json["workspaces"];
+            let patterns: Vec<String> = declared
+                .as_array()
+                .or_else(|| declared["packages"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect();
+            if !patterns.is_empty() {
+                found.roots.push((folder(path).to_string(), patterns));
+            }
+        }
+        found
+    }
+
+    /// Whether the manifest at `path` gets `name` from its own workspace.
+    fn provides(&self, path: &str, name: &str) -> bool {
+        let dir = folder(path);
+        self.roots.iter().any(|(root, patterns)| {
+            (dir == root || is_member(root, patterns, dir))
+                && self
+                    .packages
+                    .iter()
+                    .any(|(package, at)| package == name && is_member(root, patterns, at))
+        })
+    }
+}
+
+fn package_manifest(
+    raw: &str,
+    path: &str,
+    manifest: &Value,
+    workspaces: &Workspaces,
+    out: &mut ConfigScan,
+) {
     for section in [
         "dependencies",
         "devDependencies",
@@ -330,8 +426,10 @@ fn package_manifest(raw: &str, manifest: &Value, out: &mut ConfigScan) {
             let remote = version.starts_with("git") || version.starts_with("http");
             let moving = matches!(version, "" | "*" | "latest" | "x")
                 || (remote && !COMMIT.is_match(version));
+            // A tag such as `latest` is looked up in the registry even so.
+            let local = matches!(version, "" | "*" | "x") && workspaces.provides(path, name);
             // Peer ranges are meant to be open.
-            if moving && section != "peerDependencies" {
+            if moving && !local && section != "peerDependencies" {
                 out.hits.push(Hit::new("TENON-SUPPLY-04", at));
             }
         }
@@ -387,7 +485,7 @@ fn tool_manifest(raw: &str, path: &str, list: &[Value], out: &mut ConfigScan) {
     }
 }
 
-pub fn scan(path: &str, raw: &str) -> ConfigScan {
+pub fn scan(path: &str, raw: &str, workspaces: &Workspaces) -> ConfigScan {
     let mut out = ConfigScan::default();
     let name = paths::file_name(path);
 
@@ -423,7 +521,7 @@ pub fn scan(path: &str, raw: &str) -> ConfigScan {
         }
     }
     if name == "package.json" {
-        package_manifest(raw, &json, &mut out);
+        package_manifest(raw, path, &json, workspaces, &mut out);
     }
     if path.contains(".claude/") && name.starts_with("settings") {
         agent_settings(raw, &json, &mut out);

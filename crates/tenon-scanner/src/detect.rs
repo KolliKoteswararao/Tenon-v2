@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::context;
 use crate::finding::Severity;
 use crate::lex::Lang;
 use crate::scope::{Facts, Origin};
@@ -87,6 +88,11 @@ re!(
 );
 re!(TEXT_ATTRIBUTE, r"\b(\w+)\.text\b");
 re!(LOCAL_URL, r"127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0");
+// A response that was given the name a request usually has.
+re!(
+    REQUEST_FROM_FETCH,
+    r"\b(req|request)\s*(?::\s*\w+\s*)?=\s*(?:await\s+)?(?:fetch|axios(?:\.\w+)?|got)\s*\("
+);
 
 re!(VM_RUN, r"\b(?:runInNewContext|runInThisContext)\s*\(");
 re!(INDIRECT_EVAL, r"\(\s*0\s*,\s*eval\s*\)\s*\(");
@@ -397,6 +403,36 @@ fn any_within(sorted: &[usize], range: &Range<usize>) -> bool {
     sorted.get(from).is_some_and(|&at| at < range.end)
 }
 
+/// `request.text()` reads what a caller sent here, not something fetched.
+fn reads_request_body(s: &Source, call: usize, fetched: &HashSet<&str>) -> bool {
+    let before = &s.code[..call];
+    let before = before.strip_suffix(".clone()").unwrap_or(before);
+    let name = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .next()
+        .unwrap_or("");
+    matches!(name, "req" | "request") && !fetched.contains(name)
+}
+
+/// A plain literal with no scheme or host, such as `"console.html"`, can only
+/// come from the page's own origin. A client with a base address is called as
+/// a method, so only the global `fetch` qualifies.
+fn same_origin(s: &Source, call: usize, url: &Range<usize>) -> bool {
+    if !s.code[call..].starts_with("fetch") || s.byte_before(call) == b'.' {
+        return false;
+    }
+    let mut rest = s.nc[url.clone()].trim().chars();
+    let Some(quote @ ('"' | '\'' | '`')) = rest.next() else {
+        return false;
+    };
+    rest.as_str().strip_suffix(quote).is_some_and(|inner| {
+        !inner.contains(quote)
+            && !inner.contains("://")
+            && !inner.starts_with("//")
+            && !inner.contains("${")
+    })
+}
+
 fn poisoning(s: &Source, hits: &mut Vec<Hit>) {
     if !s.mcp {
         return;
@@ -427,7 +463,15 @@ fn poisoning(s: &Source, hits: &mut Vec<Hit>) {
         Lang::Js => {
             let fetches = positions(&FETCH, &s.code);
             let locals = positions(&LOCAL_URL, &s.nc);
+            let fetched: HashSet<&str> = REQUEST_FROM_FETCH
+                .captures_iter(&s.code)
+                .filter_map(|c| c.get(1))
+                .map(|m| m.as_str())
+                .collect();
             for m in TEXT_CALL.find_iter(&s.code) {
+                if reads_request_body(s, m.start(), &fetched) {
+                    continue;
+                }
                 let Some(request) = fetches
                     .partition_point(|&at| at < m.start())
                     .checked_sub(1)
@@ -438,7 +482,7 @@ fn poisoning(s: &Source, hits: &mut Vec<Hit>) {
                 let local = s
                     .args(request)
                     .and_then(|a| s.leading_args(&a)[0].clone())
-                    .is_some_and(|url| any_within(&locals, &url));
+                    .is_some_and(|url| any_within(&locals, &url) || same_origin(s, request, &url));
                 if !local {
                     hits.push(Hit::new("TENON-POISON-03", m.start()));
                 }
@@ -510,6 +554,15 @@ pub fn is_namespace_url(url: &str) -> bool {
     .contains(&host)
 }
 
+/// `host === "0.0.0.0"` and `case "0.0.0.0":` ask about the address rather
+/// than bind it.
+fn compared(s: &Source, literal: Range<usize>) -> bool {
+    let before = s.nc[..literal.start].trim_end();
+    let after = s.nc[literal.end..].trim_start();
+    ["==", "!=", "case"].iter().any(|op| before.ends_with(op))
+        || ["==", "!="].iter().any(|op| after.starts_with(op))
+}
+
 fn network(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     for m in s.code_matches(&TLS_REJECT) {
         hits.push(Hit::new("TENON-AUTH-04", m.start()).fix("false", "true"));
@@ -544,7 +597,7 @@ fn network(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     }
 
     for m in BIND_ALL.find_iter(&s.nc) {
-        if BIND_CONTEXT.is_match(line_of(s, m.start())) {
+        if BIND_CONTEXT.is_match(line_of(s, m.start())) && !compared(s, m.range()) {
             hits.push(Hit::new("TENON-AUTH-02", m.start()).fix("0.0.0.0", "127.0.0.1"));
         }
     }
@@ -1088,6 +1141,10 @@ fn shell(s: &Source, hits: &mut Vec<Hit>) {
 }
 
 fn file_paths(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
+    // The finding says a tool opens the path; such a program offers none.
+    if s.lang == Lang::Js && context::is_mcp_client_only(&s.nc) && !facts.has_handlers() {
+        return;
+    }
     let regex = match s.lang {
         Lang::Js => &*JS_FS,
         Lang::Python => &*PY_OPEN,

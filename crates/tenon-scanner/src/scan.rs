@@ -204,7 +204,7 @@ fn invisible_text(lines: &Lines) -> Vec<Hit> {
         .collect()
 }
 
-fn scan_file(file: &SourceFile, out: &mut Collected) {
+fn scan_file(file: &SourceFile, workspaces: &config::Workspaces, out: &mut Collected) {
     let (path, raw) = (file.path.as_str(), file.content.as_str());
     let lines = Lines::new(raw);
     let mut hits: Vec<Hit> = secrets::tokens(raw)
@@ -236,7 +236,7 @@ fn scan_file(file: &SourceFile, out: &mut Collected) {
         hits.extend(invisible_text(&lines));
         visible = raw.to_string();
     } else {
-        let config = config::scan(path, raw);
+        let config = config::scan(path, raw, workspaces);
         if !config.definitions.is_empty() || !config.actors.is_empty() {
             hits.extend(invisible_text(&lines));
         }
@@ -384,6 +384,12 @@ pub fn scan_files(files: &[SourceFile]) -> Result<ScanReport, ScanError> {
         .collect();
     ordered.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let workspaces = config::Workspaces::read(
+        ordered
+            .iter()
+            .filter(|f| paths::file_name(&f.path) == "package.json")
+            .map(|f| (f.path.as_str(), f.content.as_str())),
+    );
     let mut collected = Collected::default();
     let (mut scanned, mut skipped) = (0, 0);
     let mut partial = false;
@@ -402,7 +408,7 @@ pub fn scan_files(files: &[SourceFile]) -> Result<ScanReport, ScanError> {
                 .push(format!("{}: larger than 1 MB, not scanned", file.path));
         } else {
             scanned += 1;
-            scan_file(file, &mut collected);
+            scan_file(file, &workspaces, &mut collected);
         }
     }
     if scanned == 0 {

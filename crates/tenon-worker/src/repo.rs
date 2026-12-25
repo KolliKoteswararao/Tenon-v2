@@ -19,7 +19,7 @@ pub enum RepoInputError {
     ProfileOnly(String),
     #[error("only github.com repositories can be scanned")]
     NotGitHub,
-    #[error("remove the credential from the URL; the worker reads GITHUB_TOKEN itself")]
+    #[error("remove the credential from the URL; the worker never takes one from an address")]
     Credentials,
     #[error("not a valid GitHub repository address: {0}")]
     Invalid(&'static str),
