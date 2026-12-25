@@ -37,6 +37,11 @@ re!(
     AUTH_HEADER,
     r#"(?i)headers(?:\.get)?\s*[\[(]\s*["'](?:authorization|x-api-key)["']|["'](?:authorization|x-api-key)["']\s*:"#
 );
+// Go hands back the file and an error; the first name is the file.
+re!(
+    GO_TEMPORARY,
+    r"\b([A-Za-z_]\w*)[ \t]*,[ \t]*\w+[ \t]*:?=[ \t]*(os\.(?:CreateTemp|MkdirTemp)\([^\n]*)"
+);
 re!(
     ASSIGNMENT,
     r"(?m)\b([A-Za-z_$][\w$]*)[ \t]*(?::=|=)([^=>\n;][^\n;]*)"
@@ -57,6 +62,40 @@ re!(
     r"\b(?:func|fn)\b[^\n]*$|\bfunction\b[^{};]*$"
 );
 
+/// One quoted string with nothing put into it.
+fn whole_string(text: &str) -> bool {
+    let mut chars = text.trim().chars();
+    match (chars.next(), chars.next_back()) {
+        (Some(open @ ('"' | '\'' | '`')), Some(close)) if open == close => {
+            let inner = chars.as_str();
+            !inner.contains(open) && !inner.contains("${")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the name at `start` is read off the global `object`, as in
+/// `process.env`.
+pub fn member_of(code: &str, start: usize, object: &str) -> bool {
+    code[..start]
+        .strip_suffix(object)
+        .is_some_and(|head| !head.ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c)))
+}
+
+/// `name = value` or `name: Type = value` in a parameter list.
+fn has_default(params: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    params.match_indices(name).any(|(at, _)| {
+        let rest = &params[at + name.len()..];
+        !params[..at].ends_with(word)
+            && !rest.starts_with(word)
+            && rest
+                .split(',')
+                .next()
+                .is_some_and(|one| one.replace("=>", "").contains('='))
+    })
+}
+
 struct Block {
     start: usize,
     /// The `{` of a braced function, or where a Python one begins.
@@ -73,6 +112,22 @@ struct Scopes {
     events: Vec<(usize, Option<usize>)>,
 }
 
+/// Whether `tail` can be a return type. In `name(): T { try` the block has
+/// already opened, and what follows is inside it.
+fn is_return_type(tail: &str) -> bool {
+    let mut depth = 0usize;
+    for byte in tail.bytes() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return false,
+            b'}' => depth -= 1,
+            b';' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 /// Whether the text before a `{` opens a function.
 fn opens_function(s: &Source, open: usize) -> bool {
     let near = s.around(open, 300, 0);
@@ -86,7 +141,7 @@ fn opens_function(s: &Source, open: usize) -> bool {
         return false;
     };
     let tail = trimmed[close + 1..].trim_start();
-    if !(tail.is_empty() || tail.starts_with(':')) {
+    if !(tail.is_empty() || tail.starts_with(':') && is_return_type(tail)) {
         return false;
     }
     let mut depth = 0usize;
@@ -285,6 +340,16 @@ impl<'a, 's> Facts<'a, 's> {
             }
         }
 
+        if s.lang == Lang::Go {
+            for c in GO_TEMPORARY.captures_iter(&s.code) {
+                if let (Some(name), Some(value)) = (c.get(1), c.get(2)) {
+                    let history = assigned.entry(name.as_str()).or_default();
+                    history.push((name.start(), value.range()));
+                    history.sort_by_key(|(at, _)| *at);
+                }
+            }
+        }
+
         let mut handlers: Vec<Range<usize>> = HANDLER_CALL
             .find_iter(&s.code)
             .filter_map(|m| s.args(m.start()))
@@ -383,6 +448,33 @@ impl<'a, 's> Facts<'a, 's> {
                 .is_some_and(|f| any_within(&self.auth, &(f.start..f.end)))
     }
 
+    /// Whether `name` holds nothing but strings written out in full.
+    pub fn literal(&self, offset: usize, name: &str) -> bool {
+        !self.s.raw
+            && self.argument(offset, name).is_none()
+            && self.assigned.get(name).is_some_and(|history| {
+                history
+                    .iter()
+                    .all(|(_, value)| whole_string(&self.s.nc[value.clone()]))
+            })
+    }
+
+    /// Whether `name` is only ever a constant holding the program's own
+    /// process number.
+    pub fn process_number(&self, offset: usize, name: &str) -> bool {
+        !self.s.raw
+            && self.argument(offset, name).is_none()
+            && self.assigned.get(name).is_some_and(|history| {
+                history.iter().all(|(at, value)| {
+                    self.s.ends_with_before(*at, "const")
+                        && matches!(
+                            self.s.code[value.clone()].trim(),
+                            "process.pid" | "process.ppid"
+                        )
+                })
+            })
+    }
+
     /// Whether the file registers anything a caller can invoke.
     pub fn has_handlers(&self) -> bool {
         !self.handlers.is_empty()
@@ -400,6 +492,14 @@ impl<'a, 's> Facts<'a, 's> {
                 return false;
             };
             if found.function {
+                // The list before the brace, however many lines it spans. One
+                // with a default holds the author's choice until overridden.
+                if self.s.lang != Lang::Python {
+                    let params = self.parameters_before(found.open);
+                    if self.declared(params, name).is_some() && !has_default(params, name) {
+                        return true;
+                    }
+                }
                 let head = self.s.around(found.start, 0, 300);
                 let text = &self.s.code[head];
                 let params = text.find('(').map_or("", |open| {
@@ -528,6 +628,13 @@ impl<'a, 's> Facts<'a, 's> {
             return Some(Origin::Validated);
         }
         let text = &code[value.clone()];
+        // The system picked the name, and the program made the file.
+        let made = text.trim_start();
+        if self.s.lang == Lang::Go
+            && (made.starts_with("os.CreateTemp(") || made.starts_with("os.MkdirTemp("))
+        {
+            return Some(Origin::Author);
+        }
         let argv = text.contains("process.argv") || text.contains("sys.argv");
         let meta = text.contains("import.meta");
         let mut origin = if argv { Origin::Argv } else { Origin::Author };
@@ -540,11 +647,12 @@ impl<'a, 's> Facts<'a, 's> {
                 || (argv && name == "argv")
                 || (meta && matches!(name, "import" | "meta" | "url"));
             // The running program's own number, not something it was told.
-            let own_id = matches!(name, "pid" | "ppid")
-                && code[..start].strip_suffix("process.").is_some_and(|head| {
-                    !head.ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c))
-                });
-            if fixed || own_id {
+            let own_id = matches!(name, "pid" | "ppid") && member_of(code, start, "process.");
+            // Set by whoever runs the program, not by whoever calls the tool.
+            let environment = (name == "env" && member_of(code, start, "process."))
+                || member_of(code, start, "process.env.")
+                || (name == "environ" && member_of(code, start, "os."));
+            if fixed || own_id || environment {
                 continue;
             }
             match self.origin(name, at, depth + 1)? {

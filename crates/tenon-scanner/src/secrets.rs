@@ -148,8 +148,23 @@ fn looks_random(value: &str) -> bool {
 fn describes(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let suffix = [
-        "header", "name", "url", "type", "field", "path", "file", "endpoint", "param", "prefix",
-        "_id", "regex", "pattern", "arn",
+        "header",
+        "name",
+        "url",
+        "type",
+        "field",
+        "path",
+        "file",
+        "endpoint",
+        "param",
+        "prefix",
+        "_id",
+        "regex",
+        "pattern",
+        "arn",
+        "characters",
+        "charset",
+        "chars",
     ]
     .iter()
     .any(|s| name.ends_with(s));
@@ -168,8 +183,28 @@ fn describes(name: &str) -> bool {
     suffix || paging
 }
 
+/// `eyJ….legacy-anon-key.signature`: words where a token has bytes.
+fn is_stand_in_jwt(value: &str) -> bool {
+    let words = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'_'))
+    };
+    matches!(
+        value.split('.').collect::<Vec<_>>()[..],
+        [header, payload, signature]
+            if header.starts_with("eyJ") && words(payload) && words(signature)
+    )
+}
+
 fn is_secret_value(value: &str) -> bool {
-    !value.starts_with(['$', '<', '{', '%']) && !is_placeholder(value) && !is_public_anon_key(value)
+    !value.starts_with(['$', '<', '{', '%'])
+        // Made to be handed to every browser.
+        && !value.starts_with("sb_publishable_")
+        && !is_placeholder(value)
+        && !is_public_anon_key(value)
+        && !is_stand_in_jwt(value)
 }
 
 /// Ranges of values assigned to secret-looking names.

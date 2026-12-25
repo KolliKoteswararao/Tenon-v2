@@ -375,12 +375,21 @@ fn exec_04_fake_read_only_sql() {
         "src/a.ts",
         &ts("if (!sql.trim().toUpperCase().startsWith(\"SELECT\")) throw e;\nawait db.query(sql);"),
     );
-    silent(
+    // `COMMIT; DROP TABLE t` ends the transaction and carries on.
+    fires(
         "TENON-EXEC-04",
         "src/a.ts",
         &ts(&format!(
             "await c.query(\"BEGIN TRANSACTION READ ONLY\");\n{tool}"
         )),
+    );
+    // One statement inside the transaction cannot end it.
+    silent(
+        "TENON-EXEC-04",
+        "src/a.ts",
+        &ts(
+            "await c.query(\"BEGIN TRANSACTION READ ONLY\");\nserver.tool(\"q\", \"read-only\", async ({ sql }) => db.query({ text: sql, queryMode: \"extended\" }));",
+        ),
     );
     silent(
         "TENON-EXEC-04",

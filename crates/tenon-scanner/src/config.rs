@@ -1,6 +1,7 @@
 //! Rules that read configuration: MCP client files, agent settings, package
 //! manifests, tool manifests and scripts.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -485,15 +486,46 @@ fn tool_manifest(raw: &str, path: &str, list: &[Value], out: &mut ConfigScan) {
     }
 }
 
+/// Where `#` comments run, in order. A `#` inside quotes or a word is text.
+fn comments(raw: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        let mut quote = None;
+        let mut previous = b' ';
+        for (i, &byte) in line.as_bytes().iter().enumerate() {
+            match quote {
+                Some(open) if byte == open && previous != b'\\' => quote = None,
+                Some(_) => {}
+                None if previous != b'\\' && matches!(byte, b'"' | b'\'') => quote = Some(byte),
+                None if byte == b'#' && previous.is_ascii_whitespace() => {
+                    found.push(offset + i..offset + line.len());
+                    break;
+                }
+                None => {}
+            }
+            previous = byte;
+        }
+        offset += line.len();
+    }
+    found
+}
+
 pub fn scan(path: &str, raw: &str, workspaces: &Workspaces) -> ConfigScan {
     let mut out = ConfigScan::default();
     let name = paths::file_name(path);
 
     // Commands that run by themselves: scripts, hooks, container builds.
-    for m in PIPE_TO_SHELL.find_iter(raw) {
+    let commented = comments(raw);
+    let outside = |at: usize| {
+        let next = commented.partition_point(|c| c.end <= at);
+        !commented.get(next).is_some_and(|c| c.contains(&at))
+    };
+    let runs = |m: &regex::Match| outside(m.start()) && outside(m.end() - 1);
+    for m in PIPE_TO_SHELL.find_iter(raw).filter(runs) {
         out.hits.push(Hit::new("TENON-SUPPLY-03", m.start()));
     }
-    for m in SKIP_PERMISSIONS.find_iter(raw) {
+    for m in SKIP_PERMISSIONS.find_iter(raw).filter(runs) {
         out.hits.push(Hit::new("TENON-GUARD-01", m.start()));
     }
 

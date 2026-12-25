@@ -9,7 +9,7 @@ use regex::Regex;
 use crate::context;
 use crate::finding::Severity;
 use crate::lex::Lang;
-use crate::scope::{Facts, Origin};
+use crate::scope::{Facts, Origin, member_of};
 use crate::source::Source;
 use crate::sql;
 
@@ -287,11 +287,31 @@ re!(
     PREFIX_GUARD,
     r#"(?i)starts_?with\(\s*["'](?:select|with)\b"#
 );
+// A parser reads the statement before it runs.
 re!(
-    SQL_ENFORCED,
-    r"(?i)(?:TRANSACTION|CHARACTERISTICS AS TRANSACTION)\s+READ\s+ONLY|default_transaction_read_only|sqlparser|pgsql-ast-parser|node-sql-parser|sqlglot"
+    SQL_PARSED,
+    r"(?i)sqlparser|pgsql-ast-parser|node-sql-parser|sqlglot"
+);
+// This holds only while the text cannot end the transaction and carry on.
+re!(
+    READ_ONLY_TRANSACTION,
+    r"(?i)(?:TRANSACTION|CHARACTERISTICS AS TRANSACTION)\s+READ\s+ONLY|default_transaction_read_only"
+);
+// The extended protocol takes one statement, and so does refusing a `;` in the
+// statement. Splitting anything else on `;` guards nothing.
+re!(
+    ONE_STATEMENT,
+    r#"(?i)\bqueryMode\s*:\s*["']extended["']|(?:sql|query|statement)\w*(?:\.\w+\(\))*\.(?:includes|indexOf|search|split|count|find)\(\s*["'];["']|["'];["']\s+(?:not\s+)?in\s+(?:\w+\.)*\w*(?:sql|query|statement)"#
 );
 re!(SQL_ENFORCED_FLAG, r"\breadonly\s*:\s*true\b");
+// `const re = /../` and `const re = new RegExp(..)`.
+re!(
+    REGEX_NAME,
+    r"\b([A-Za-z_$][\w$]*)\s*(?::\s*RegExp\s*)?=\s*(?:/|new\s+RegExp\b)"
+);
+// A schema for what a tool returns or a service answered. The words must touch:
+// `GetResultSchema` is as likely the input of a `get_result` tool.
+re!(OUTPUT_NAME, r"(?i)(?:output|response)(?:schema|shape)$");
 
 re!(PASSTHROUGH, r"\.passthrough\(\)");
 re!(ADDITIONAL, r#"\badditionalProperties["']?\s*:\s*true\b"#);
@@ -818,8 +838,23 @@ fn child_process<'s>(s: &'s Source<'_>) -> ChildProcess<'s> {
     found
 }
 
+/// Whether a command is assembled from anything but the program's own process
+/// number.
+fn assembled(s: &Source, facts: &Facts, range: Range<usize>) -> bool {
+    s.identifiers(range).any(|(at, name)| {
+        let next = s.code[at + name.len()..].trim_start();
+        let own = match name {
+            "process" => next.starts_with(".pid") || next.starts_with(".ppid"),
+            "pid" | "ppid" if member_of(&s.code, at, "process.") => true,
+            _ => facts.process_number(at, name),
+        };
+        !own
+    })
+}
+
 fn judge_child_process(
     s: &Source,
+    facts: &Facts,
     original: &str,
     offset: usize,
     shell_options: &[usize],
@@ -833,7 +868,7 @@ fn judge_child_process(
         return;
     };
     let shell = if SHELL_STRING.contains(&original) {
-        s.is_dynamic(first)
+        assembled(s, facts, first)
     } else {
         // `spawn("sh", ["-c", x])`.
         let through_argv = SHELL_LITERAL.is_match(&s.nc[first.clone()])
@@ -939,7 +974,7 @@ fn computed_calls<'s>(
     found
 }
 
-fn js_shell(s: &Source, hits: &mut Vec<Hit>) {
+fn js_shell(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     if !CHILD_PROCESS.is_match(&s.nc) {
         return;
     }
@@ -988,12 +1023,12 @@ fn js_shell(s: &Source, hits: &mut Vec<Hit>) {
                 continue;
             }
         }
-        judge_child_process(s, original, whole.start(), &shell_options, hits);
+        judge_child_process(s, facts, original, whole.start(), &shell_options, hits);
     }
     // `cp["exec"](x)`.
     for (original, close, _) in computed {
         if s.code[close + 1..].trim_start().starts_with('(') {
-            judge_child_process(s, original, close, &shell_options, hits);
+            judge_child_process(s, facts, original, close, &shell_options, hits);
         }
     }
 }
@@ -1125,9 +1160,9 @@ fn go_shell(s: &Source, hits: &mut Vec<Hit>) {
     }
 }
 
-fn shell(s: &Source, hits: &mut Vec<Hit>) {
+fn shell(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     match s.lang {
-        Lang::Js => js_shell(s, hits),
+        Lang::Js => js_shell(s, facts, hits),
         Lang::Python => python_shell(s, hits),
         Lang::Go => go_shell(s, hits),
         Lang::Rust => {
@@ -1200,25 +1235,71 @@ fn path_call(s: &Source, facts: &Facts, offset: usize, hits: &mut Vec<Hit>) {
     }
 }
 
-fn read_only_sql(s: &Source, hits: &mut Vec<Hit>) {
-    if SQL_ENFORCED.is_match(&s.nc) || SQL_ENFORCED_FLAG.is_match(&s.code) {
+/// Whether the `.exec` at `dot` belongs to a regular expression.
+fn on_a_regex(s: &Source, dot: usize, names: &HashSet<&str>) -> bool {
+    let before = &s.code[..dot];
+    let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+    let name = &before[head.len()..];
+    // `/^select/i.exec(x)`: what follows the slash is its flags.
+    let literal = head.ends_with('/') && name.bytes().all(|b| b"dgimsuvy".contains(&b));
+    literal || names.contains(name)
+}
+
+/// `if sql.startsWith("SELECT"): raise` is a write path turning reads away.
+fn turns_reads_away(s: &Source, guard: usize) -> bool {
+    let near = s.around(guard, 200, 0);
+    let before = &s.code[near.start..guard];
+    let line = before.rfind('\n').map_or(before, |at| &before[at + 1..]);
+    let mut words = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .skip_while(|word| *word != "if");
+    if words.next().is_none() || words.any(|word| word == "not") || line.contains('!') {
+        return false;
+    }
+    let Some(args) = s.args(guard) else {
+        return false;
+    };
+    let after = s.code.get(args.end + 1..).unwrap_or("");
+    let body = after.trim_start_matches(|c: char| c.is_whitespace() || ":){".contains(c));
+    body.starts_with("raise ") || body.starts_with("throw ")
+}
+
+fn read_only_sql(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
+    if SQL_PARSED.is_match(&s.nc) || SQL_ENFORCED_FLAG.is_match(&s.code) {
+        return;
+    }
+    // `COMMIT; DROP TABLE t` walks out of a read-only transaction.
+    if READ_ONLY_TRANSACTION.is_match(&s.nc) && ONE_STATEMENT.is_match(&s.nc) {
         return;
     }
     for m in s.code_matches(&PREFIX_GUARD) {
-        hits.push(Hit::new("TENON-EXEC-04", m.start()));
+        if !turns_reads_away(s, m.start()) {
+            hits.push(Hit::new("TENON-EXEC-04", m.start()));
+        }
     }
     if !READ_ONLY_CLAIM.is_match(&s.nc) {
         return;
     }
+    let regexes: HashSet<&str> = REGEX_NAME
+        .captures_iter(&s.code)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.as_str())
+        .collect();
     for m in SQL_CALL.find_iter(&s.code) {
+        if m.as_str().starts_with(".exec(") && on_a_regex(s, m.start(), &regexes) {
+            continue;
+        }
         let Some(args) = s.args(m.start()) else {
             continue;
         };
         // A second argument means bound parameters.
         if let [Some(only), None] = s.leading_args(&args)
-            && s.identifiers(only)
-                .take(256)
-                .any(|(_, n)| SQL_NAME.is_match(n))
+            && s.identifiers(only).take(256).any(|(at, n)| {
+                // Not a constant, nor a statement written out in full.
+                let own = s.byte_before(at) != b'.'
+                    && (!n.bytes().any(|b| b.is_ascii_lowercase()) || facts.literal(at, n));
+                SQL_NAME.is_match(n) && !own
+            })
         {
             hits.push(Hit::new("TENON-EXEC-04", m.start()));
         }
@@ -1227,24 +1308,94 @@ fn read_only_sql(s: &Source, hits: &mut Vec<Hit>) {
 
 fn execution(s: &Source, facts: &Facts, hits: &mut Vec<Hit>) {
     evaluation(s, hits);
-    shell(s, hits);
+    shell(s, facts, hits);
     if !s.mcp {
         return;
     }
     file_paths(s, facts, hits);
-    read_only_sql(s, hits);
+    read_only_sql(s, facts, hits);
     sql::injection(s, facts, hits);
+    open_schemas(s, hits);
+}
+
+fn open_schemas(s: &Source, hits: &mut Vec<Hit>) {
+    let mut found = Vec::new();
     for m in PASSTHROUGH.find_iter(&s.code) {
-        hits.push(Hit::new("TENON-SCHEMA-01", m.start()).fix(".passthrough()", ".strict()"));
+        found.push(Hit::new("TENON-SCHEMA-01", m.start()).fix(".passthrough()", ".strict()"));
     }
     for m in s.code_matches(&ADDITIONAL) {
-        hits.push(Hit::new("TENON-SCHEMA-01", m.start()).fix("true", "false"));
+        found.push(Hit::new("TENON-SCHEMA-01", m.start()).fix("true", "false"));
     }
     if s.lang == Lang::Python {
         for m in s.code_matches(&PY_EXTRA) {
-            hits.push(Hit::new("TENON-SCHEMA-01", m.start()).fix("allow", "forbid"));
+            found.push(Hit::new("TENON-SCHEMA-01", m.start()).fix("allow", "forbid"));
         }
     }
+    hits.extend(outside_output_schemas(s, found));
+}
+
+/// How far out a declaration is looked for, and how long a chain is followed.
+const MAX_ENCLOSING: usize = 32;
+const MAX_CHAIN: usize = 64;
+
+/// The name given to the expression that runs up to `end`: `name =` or `name:`.
+fn given_name<'c>(code: &'c str, end: usize, openers: &HashMap<usize, usize>) -> &'c str {
+    let bytes = code.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let mut i = end;
+    // Back over `z.object(..).nullable()` to what comes before it.
+    for _ in 0..MAX_CHAIN {
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i > 0 && word(bytes[i - 1]) {
+            while i > 0 && word(bytes[i - 1]) {
+                i -= 1;
+            }
+        } else if let Some(&open) = i.checked_sub(1).and_then(|at| openers.get(&at)) {
+            i = open;
+        } else {
+            break;
+        }
+    }
+    if i == 0 || !matches!(bytes[i - 1], b'=' | b':') {
+        return "";
+    }
+    let head = code[..i - 1].trim_end();
+    let rest = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+    &head[rest.len()..]
+}
+
+/// Drops what sits in the declaration of an output schema.
+fn outside_output_schemas(s: &Source, mut found: Vec<Hit>) -> Vec<Hit> {
+    found.sort_by_key(|hit| hit.offset);
+    let bytes = s.code.as_bytes();
+    let mut open = Vec::new();
+    let mut openers = HashMap::new();
+    let mut known: HashMap<usize, bool> = HashMap::new();
+    let mut at = 0;
+    found.retain(|hit| {
+        while at < hit.offset.min(bytes.len()) {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => open.push(at),
+                b')' | b']' | b'}' => {
+                    if let Some(from) = open.pop() {
+                        openers.insert(at, from);
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        let output = |end: usize| OUTPUT_NAME.is_match(given_name(&s.code, end, &openers));
+        !output(hit.offset)
+            && !open
+                .iter()
+                .rev()
+                .take(MAX_ENCLOSING)
+                .any(|&from| *known.entry(from).or_insert_with(|| output(from)))
+    });
+    found
 }
 
 /// The statement around a call: from the previous statement boundary to the
