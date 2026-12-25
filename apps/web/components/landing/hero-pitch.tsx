@@ -10,7 +10,7 @@ export function HeroPitch() {
   return (
     <div className="min-w-0">
       <h1 className="font-serif text-[2.75rem] leading-[1.02] tracking-tight text-balance sm:text-6xl xl:text-7xl">
-        Security guardrails and deterministic undo for MCP agents.
+        Deterministic undo and security guardrails for MCP agents.
       </h1>
       <p className="mt-5 max-w-xl text-base text-muted">
         For developers whose AI agents use MCP (Model Context Protocol) tools. Check a server’s

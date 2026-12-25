@@ -26,7 +26,7 @@ const count = (html: string, pattern: RegExp) => html.match(pattern)?.length ?? 
 
 test("the hero states both halves and four facts", () => {
   const html = renderToStaticMarkup(createElement(HeroPitch));
-  assert.match(text(html), /Security guardrails and deterministic undo for MCP agents\./);
+  assert.match(text(html), /Deterministic undo and security guardrails for MCP agents\./);
   assert.equal(count(html, /<li/g), 4);
   for (const fact of [
     "Apache-2.0",
