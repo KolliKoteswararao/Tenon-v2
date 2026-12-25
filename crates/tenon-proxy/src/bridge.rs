@@ -116,15 +116,21 @@ fn owner_only(path: &FilePath) -> std::io::Result<()> {
         Ok(domain) => format!("{domain}\\{user}"),
         Err(_) => user,
     };
-    // Silent: stdout is the MCP channel.
-    let status = std::process::Command::new(PathBuf::from(root).join("System32\\icacls.exe"))
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    status.success().then_some(()).ok_or_else(failed)
+    let icacls = PathBuf::from(root).join("System32\\icacls.exe");
+    let run = |args: &[&str]| -> std::io::Result<()> {
+        // Silent: stdout is the MCP channel.
+        let status = std::process::Command::new(&icacls)
+            .arg(path)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        status.success().then_some(()).ok_or_else(failed)
+    };
+    // `/inheritance:r` keeps entries set on the file itself, so clear those first.
+    run(&["/reset"])?;
+    run(&["/inheritance:r", "/grant:r", &format!("{user}:F")])
 }
 
 #[cfg(not(windows))]
@@ -827,5 +833,34 @@ async fn stream(bridge: Arc<Bridge>, mut socket: WebSocket) {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::owner_only;
+
+    // `/inheritance:r` alone leaves an entry that is set on the file itself.
+    #[test]
+    fn an_entry_set_on_the_file_itself_is_removed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bridge.token");
+        std::fs::write(&file, "").unwrap();
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls")
+                .arg(&file)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // The Administrators group, by number so that any Windows language works.
+        icacls(&["/grant", "*S-1-5-32-544:F"]);
+
+        owner_only(&file).unwrap();
+
+        let acl = icacls(&[]);
+        assert_eq!(acl.matches(":(").count(), 1, "{acl}");
     }
 }

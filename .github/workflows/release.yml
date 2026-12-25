@@ -45,7 +45,7 @@ jobs:
         with:
           node-version: 22
       # CI tests only Linux x64. Nothing ships from a platform that fails here.
-      - run: cargo test --release --workspace --locked --target "$TARGET"
+      - run: cargo test --release --workspace --locked --no-fail-fast --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET" -p tenon-cli
       - name: Package
         run: |
