@@ -722,7 +722,8 @@ impl Shield {
             .descriptions
             .get(tool)
             .map_or("", String::as_str);
-        let mut found = profile(tool, description, &overrides);
+        let arguments = &message["params"]["arguments"];
+        let mut found = profile(tool, description, arguments, &overrides);
         // A query the guard proves read-only is a read, but only for a tool the
         // operator says runs SQL: any tool can be handed a `query` argument.
         // A shell or network tool stays one whatever it is handed.

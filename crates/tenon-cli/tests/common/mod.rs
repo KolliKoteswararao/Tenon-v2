@@ -151,6 +151,7 @@ pub async fn harness_in(root: &Path, address: &str, server: &str, mode: Mode) ->
             receipts: Some(receipts),
             hold_timeout: Duration::from_secs(10),
             recourse,
+            recording_off: None,
         },
         Link {
             to_server,
@@ -209,6 +210,7 @@ pub async fn harness_with(
             receipts: None,
             hold_timeout: Duration::from_secs(10),
             recourse: None,
+            recording_off: None,
         },
         Link {
             to_server,

@@ -4,12 +4,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::Value;
 use tenon_protocol::store::Scope;
 use tenon_scanner::tools::{Class, classify};
+
+use crate::rpc::strings;
 
 const READ_VERBS: &[&str] = &[
     "get", "list", "read", "search", "find", "describe", "show", "query", "fetch", "count", "stat",
     "view", "check", "lookup", "browse", "select",
+];
+/// Read-only tools of the official git and filesystem servers whose names do not
+/// start with a read verb, with every argument each one takes.
+const KNOWN_READS: &[(&str, &[&str])] = &[
+    ("git_status", &["repo_path"]),
+    ("git_diff_unstaged", &["repo_path", "context_lines"]),
+    ("git_diff_staged", &["repo_path", "context_lines"]),
+    ("git_diff", &["repo_path", "target", "context_lines"]),
+    ("git_diff_summary", &["repo_path", "scope", "target"]),
+    (
+        "git_log",
+        &["repo_path", "max_count", "start_timestamp", "end_timestamp"],
+    ),
+    ("git_show", &["repo_path", "revision"]),
+    (
+        "git_branch",
+        &["repo_path", "branch_type", "contains", "not_contains"],
+    ),
+    ("git_remote", &["repo_path"]),
+    ("directory_tree", &["path", "excludePatterns"]),
 ];
 const SHELL_WORDS: &[&str] = &[
     "shell",
@@ -55,6 +78,22 @@ pub(crate) fn words(name: &str) -> Vec<String> {
     words
 }
 
+/// A known read, asked for nothing more than it is known to take. git takes a
+/// value that starts with `-` as an option, and `--output=` writes a file.
+fn known_read(name: &str, arguments: &Value) -> bool {
+    let asks_only = |takes: &[&str]| match arguments {
+        Value::Null => true,
+        Value::Object(given) => given.keys().all(|key| takes.contains(&key.as_str())),
+        _ => false,
+    };
+    let mut values = Vec::new();
+    strings(arguments, "", &mut values);
+    KNOWN_READS
+        .iter()
+        .any(|(tool, takes)| *tool == name && asks_only(takes))
+        && !values.iter().any(|(_, value)| value.starts_with('-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolProfile {
     pub scope: Scope,
@@ -66,6 +105,7 @@ pub struct ToolProfile {
 pub fn profile(
     name: &str,
     description: &str,
+    arguments: &Value,
     overrides: &BTreeMap<String, BTreeSet<Class>>,
 ) -> ToolProfile {
     let configured = overrides.get(name);
@@ -77,7 +117,8 @@ pub fn profile(
     let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
     let reads = words
         .first()
-        .is_some_and(|w| READ_VERBS.contains(&w.as_str()));
+        .is_some_and(|w| READ_VERBS.contains(&w.as_str()))
+        || known_read(name, arguments);
     let guess = configured.is_none();
     let scope = if classes.contains(&Class::Shell) || (guess && !reads && has(SHELL_WORDS)) {
         Scope::Shell

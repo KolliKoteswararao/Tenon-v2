@@ -60,6 +60,8 @@ pub struct Options {
     pub hold_timeout: Duration,
     /// Lanes, snapshots and limits. `None` leaves calls as the checks decide.
     pub recourse: Option<Arc<Recourse>>,
+    /// What to tell the agent when its calls cannot be recorded or undone.
+    pub recording_off: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,6 +84,8 @@ struct Pending {
     method: String,
     /// The write-ahead frame the answer completes.
     frame: Option<Box<Prepared>>,
+    /// The answer has to say that recording is off.
+    warn: bool,
 }
 
 struct Job {
@@ -113,6 +117,8 @@ struct Shared {
     generation: AtomicU64,
     next_internal: AtomicU64,
     killed: AtomicBool,
+    /// A call of this session has been told that recording is off.
+    warned: AtomicBool,
 }
 
 /// A running gateway: send it client messages, receive what the client gets.
@@ -168,6 +174,7 @@ impl Engine {
             generation: AtomicU64::new(0),
             next_internal: AtomicU64::new(0),
             killed: AtomicBool::new(false),
+            warned: AtomicBool::new(false),
         });
 
         // Inverse calls asked for over the bridge, one at a time.
@@ -373,12 +380,11 @@ impl Shared {
     ) {
         self.record_call(tool, Decision::Block, request, reason, lane)
             .await;
-        self.reply(rpc::error(
-            id,
-            rpc::BLOCKED,
-            format!("tenon blocked this call: {reason}"),
-        ))
-        .await;
+        let mut message = format!("tenon blocked this call: {reason}");
+        if let Some(warning) = &self.options.recording_off {
+            message = format!("{message}. {warning}");
+        }
+        self.reply(rpc::error(id, rpc::BLOCKED, message)).await;
     }
 
     /// `RST`: nothing further reaches the server.
@@ -644,8 +650,24 @@ impl Shared {
             sent: false,
             method: rpc::method(message).unwrap_or_default().to_string(),
             frame: None,
+            warn: false,
         };
         locked(&self.pending).insert(id.to_string(), pending);
+    }
+
+    /// Marks a tool call whose answer has to say that recording is off: every
+    /// call that may change something, and the first of the session so that it
+    /// is heard at once. Other reads are left as the server wrote them.
+    fn warn_with_answer(&self, id: &Value, changes: bool) {
+        if self.options.recording_off.is_none() {
+            return;
+        }
+        let first = !self.warned.swap(true, Ordering::SeqCst);
+        if (first || changes)
+            && let Some(pending) = locked(&self.pending).get_mut(&id.to_string())
+        {
+            pending.warn = true;
+        }
     }
 
     /// Releases a request that will not be sent. False if the client already
@@ -699,9 +721,9 @@ impl Shared {
         .unwrap_or_else(|_| Verdict::Block("the call could not be checked".into()))
     }
 
-    fn profile_of(&self, catalog: &Catalog, tool: &str) -> ToolProfile {
+    fn profile_of(&self, catalog: &Catalog, tool: &str, arguments: &Value) -> ToolProfile {
         let description = catalog.tools.get(tool).map_or("", String::as_str);
-        profile(tool, description, &self.options.overrides)
+        profile(tool, description, arguments, &self.options.overrides)
     }
 
     async fn diff(self: &Arc<Self>, tool: &str, arguments: Value) -> String {
@@ -753,8 +775,8 @@ impl Shared {
             self.refuse(&id, Some(&tool), &message, reason).await;
             return;
         }
-        let ToolProfile { scope, untrusted } = self.profile_of(&catalog, &tool);
         let arguments = &message["params"]["arguments"];
+        let ToolProfile { scope, untrusted } = self.profile_of(&catalog, &tool, arguments);
         let placed = self
             .options
             .recourse
@@ -784,6 +806,7 @@ impl Shared {
             Some(self.barrier.begin_untrusted()),
             untrusted,
         );
+        self.warn_with_answer(&id, false);
         let this = Arc::clone(self);
         reads.spawn(async move {
             let arguments = message["params"]["arguments"].clone();
@@ -983,6 +1006,7 @@ impl Shared {
         }
         let guard = self.barrier.begin_untrusted();
         self.reserve(&job.id, &job.message, Some(guard), job.untrusted);
+        self.warn_with_answer(&job.id, true);
         self.attach(&job.id, frame);
         self.dispatch(job.id, job.message).await;
     }
@@ -1108,7 +1132,7 @@ impl Shared {
         {
             return failed("an untrusted response is still outstanding");
         }
-        let scope = self.profile_of(&catalog, &call.tool).scope;
+        let scope = self.profile_of(&catalog, &call.tool, &call.arguments).scope;
         let verdict = self.judged(&call.tool, call.arguments.clone(), scope).await;
         if let Verdict::Block(reason) = verdict
             && self.enforcing()
@@ -1167,11 +1191,29 @@ impl Shared {
         })
     }
 
+    /// An `initialize` or `server/discover` answer also says in its
+    /// instructions that recording is off: a client may show the model a
+    /// structured result in place of the text blocks a warning was added to.
+    async fn reply_surface(&self, mut message: Value) {
+        if let Some(warning) = &self.options.recording_off
+            && let Some(result) = message.get_mut("result").and_then(Value::as_object_mut)
+            && result.contains_key("capabilities")
+        {
+            // Ahead of the server's own, which a client may cut short.
+            let text = match result.get("instructions").and_then(Value::as_str) {
+                Some(own) => format!("{warning}\n\n{own}"),
+                None => warning.clone(),
+            };
+            result.insert("instructions".to_string(), text.into());
+        }
+        self.reply(message).await;
+    }
+
     /// Delivers an `initialize`, `server/discover` or `prompts/list` answer
     /// without whatever in it was never approved.
     async fn deliver_surface(&self, mut message: Value) {
         let Some(surface) = self.surface() else {
-            return self.reply(message).await;
+            return self.reply_surface(message).await;
         };
         let mut drift = Vec::new();
         let enforcing = self.enforcing();
@@ -1201,7 +1243,7 @@ impl Shared {
             }
         }
         if drift.is_empty() {
-            return self.reply(message).await;
+            return self.reply_surface(message).await;
         }
         let detail = format!("not approved in mcp-lock.json: {}", drift.join(", "));
         self.publish(json!({"type": "drift", "reason": detail}));
@@ -1218,7 +1260,7 @@ impl Shared {
             self.record(None, Decision::Block, &Value::Null, &detail)
                 .await;
         }
-        self.reply(message).await;
+        self.reply_surface(message).await;
     }
 
     async fn on_server(this: &Arc<Self>, message: Value) {
@@ -1253,6 +1295,16 @@ impl Shared {
             if before != this.barrier.state() {
                 this.options.bridge.taint_workspace().await;
                 this.publish(json!({"type": "taint"}));
+            }
+            // Added after the answer has been judged: these words are ours.
+            let mut message = message;
+            if entry.warn
+                && let Some(warning) = &this.options.recording_off
+                && let Some(content) = message
+                    .pointer_mut("/result/content")
+                    .and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": warning}));
             }
             match entry.method.as_str() {
                 "initialize" | mcp::DISCOVER | "prompts/list" => {

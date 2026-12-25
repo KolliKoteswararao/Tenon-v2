@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tenon_protocol::crypto::Keypair;
 
@@ -27,10 +28,27 @@ pub fn create(path: &Path) -> Result<Keypair, String> {
     Ok(keypair)
 }
 
+/// How long a key that another process is still writing is waited for.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
+
+/// The key at `path`, made now if there is none. A client starts every server of
+/// a project at once, so several proxies can get here together: the one that
+/// creates the file wins, and the others use its key.
 pub fn load_or_create(path: &Path) -> Result<Keypair, String> {
-    if path.exists() {
-        load(path)
-    } else {
-        create(path)
+    if !path.exists() {
+        match create(path) {
+            Ok(keypair) => return Ok(keypair),
+            // Another process created it in the meantime.
+            Err(_) if path.exists() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Its creator may not have filled it in yet.
+    let deadline = Instant::now() + WRITTEN_WITHIN;
+    loop {
+        match load(path) {
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            loaded => return loaded,
+        }
     }
 }

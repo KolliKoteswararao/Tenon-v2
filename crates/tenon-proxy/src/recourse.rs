@@ -100,6 +100,8 @@ pub struct Placement {
 /// One session's lanes, snapshots and limits.
 pub struct Recourse {
     journal: Option<Journal>,
+    /// Why there is no journal, when there should be one.
+    failure: Option<String>,
     /// `[undo] enabled`: lanes, `L3` holds and snapshots.
     lanes_on: bool,
     workspace: String,
@@ -127,12 +129,14 @@ impl Recourse {
         if !policy.undo.enabled && !policy.blast_radius.enabled {
             return None;
         }
+        let mut failure = None;
         let journal = match receipts {
             Some(receipts) if policy.undo.enabled => {
                 match journal(policy, state_dir, sandbox, receipts).await {
                     Ok(journal) => Some(journal),
                     Err(error) => {
                         eprintln!("tenon: undo is off: {error}");
+                        failure = Some(error.to_string());
                         None
                     }
                 }
@@ -141,6 +145,7 @@ impl Recourse {
         };
         Some(Self {
             journal,
+            failure,
             lanes_on: policy.undo.enabled,
             workspace: workspace_id(sandbox.root()),
             server: server.to_string(),
@@ -155,6 +160,11 @@ impl Recourse {
 
     pub fn journal(&self) -> Option<&Journal> {
         self.journal.as_ref()
+    }
+
+    /// Why undo is off although the policy asks for it.
+    pub fn undo_failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn tracker(&self) -> MutexGuard<'_, BlastRadiusTracker> {

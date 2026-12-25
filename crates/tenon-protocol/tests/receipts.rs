@@ -36,6 +36,22 @@ async fn write(path: &Path, count: u64) -> Vec<Receipt> {
     receipts
 }
 
+/// Two proxies starting together on a new project: while one is writing the
+/// new file, SQLite refuses the other's switch to WAL without waiting.
+#[test]
+fn a_new_database_someone_else_is_writing_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("receipts.db");
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    ReceiptLog::open(&path, keypair()).unwrap();
+    release.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_form_one_unbroken_chain() {
     let dir = tempfile::tempdir().unwrap();

@@ -229,11 +229,16 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
     let receipts = keys::load_or_create(&state.join("receipts.key")).and_then(|key| {
         ReceiptLog::open(&state.join("receipts.db"), key).map_err(|e| e.to_string())
     });
+    let mut recording_off = None;
     let receipts = match receipts {
         // The writer lives as long as a sender does.
         Ok(log) => Some(log.sender()),
         Err(error) => {
             eprintln!("tenon: receipts are off: {error}");
+            recording_off = Some(warning(
+                "recording is off for this session: calls are not logged, and `tenon undo` cannot take back changes made now",
+                &error,
+            ));
             None
         }
     };
@@ -253,6 +258,15 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
     )
     .await
     .map(Arc::new);
+    // A remote server has no undo to lose.
+    if let Some(error) = recourse.as_ref().and_then(|r| r.undo_failure())
+        && local_files
+    {
+        recording_off = Some(warning(
+            "undo is off for this session: `tenon undo` cannot take back changes made now",
+            error,
+        ));
+    }
     let options = Options {
         server_name: spec.name.clone(),
         client_id,
@@ -272,8 +286,17 @@ pub async fn launch(args: LaunchArgs) -> Result<Engine, String> {
         receipts,
         hold_timeout: Duration::from_secs(policy.proxy.hold_timeout_secs),
         recourse,
+        recording_off,
     };
     Ok(Engine::start(options, link))
+}
+
+/// What the agent is told when its calls cannot be recorded. It is the only
+/// thing the person at the other end will see: stderr is rarely shown.
+fn warning(what: &str, cause: &str) -> String {
+    format!(
+        "Tenon warning: {what}. Cause: {cause}. Restarting the agent tries again. Tell the user this in your answer."
+    )
 }
 
 fn is_loopback_url(url: &str) -> bool {

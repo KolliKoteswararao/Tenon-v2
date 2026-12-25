@@ -7,9 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -190,8 +190,7 @@ impl ReceiptLog {
     pub fn open(path: &Path, keypair: Keypair) -> Result<Self, ReceiptError> {
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
-        let mode: String =
-            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        let mode = switch_to_wal(&connection)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(ReceiptError::NotWal(mode));
         }
@@ -238,6 +237,23 @@ impl ReceiptLog {
     pub fn close(self) -> Result<(), ReceiptError> {
         drop(self.sender);
         self.writer.join().map_err(|_| ReceiptError::Closed)
+    }
+}
+
+/// SQLite answers "busy" to this switch without calling the busy handler, so
+/// proxies starting together on a new project would record nothing.
+fn switch_to_wal(connection: &Connection) -> Result<String, rusqlite::Error> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
     }
 }
 

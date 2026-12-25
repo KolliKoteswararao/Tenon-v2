@@ -9,7 +9,7 @@ use tenon_protocol::store::Scope;
 use tenon_protocol::taint::TaintState;
 
 use crate::classify::words;
-use crate::paths::{Resolved, Sandbox};
+use crate::paths::{PathViolation, Resolved, Sandbox};
 use crate::rpc::strings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +232,22 @@ fn check_paths(arguments: &Value, scope: Scope, taint: TaintState, sandbox: &San
     Verdict::Allow
 }
 
+/// git reads `<revision>:<path>` as that file's contents, so a protected file
+/// is not read out of history either.
+fn check_revisions(tool: &str, arguments: &Value, sandbox: &Sandbox) -> Verdict {
+    if tool.starts_with("git_") {
+        for key in ["revision", "target"] {
+            let text = arguments[key].as_str().unwrap_or_default();
+            for path in text.split(':').skip(1) {
+                if let Err(violation @ PathViolation::Sensitive(_)) = sandbox.check(path) {
+                    return Verdict::Block(violation.to_string());
+                }
+            }
+        }
+    }
+    Verdict::Allow
+}
+
 /// Protected paths are refused in any session. The rest of the restrictions
 /// start once the session has read something an outsider wrote.
 pub fn judge(
@@ -254,7 +270,10 @@ pub fn judge_call(
     sandbox: &Sandbox,
     egress: &BTreeSet<String>,
 ) -> Verdict {
-    let verdict = check_paths(arguments, scope, taint, sandbox);
+    let verdict = match check_paths(arguments, scope, taint, sandbox) {
+        Verdict::Allow => check_revisions(tool, arguments, sandbox),
+        refused => refused,
+    };
     if verdict != Verdict::Allow || taint == TaintState::Clean {
         return verdict;
     }
