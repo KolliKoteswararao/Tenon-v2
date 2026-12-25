@@ -12,6 +12,49 @@ The proxy, the shield and `tenon lock` speak both kinds of MCP: the stateless
 2026-07-28 revision and the earlier ones that start with `initialize`
 (2025-06-18, 2025-11-25).
 
+## Download
+
+The `tenon` command, ready to run, with no Rust or C compiler to install. Take
+the file for your system from the
+[latest release](https://github.com/KolliKoteswararao/Tenon-v2/releases/latest):
+
+| System | File |
+|---|---|
+| Windows x64 | `tenon-windows-x64.zip` |
+| macOS, Apple silicon | `tenon-macos-arm64.tar.gz` |
+| macOS, Intel | `tenon-macos-x64.tar.gz` |
+| Linux x64, glibc 2.35 or later (Ubuntu 22.04, Debian 12) | `tenon-linux-x64.tar.gz` |
+| Linux arm64, glibc 2.35 or later | `tenon-linux-arm64.tar.gz` |
+
+On Windows, in PowerShell:
+
+```powershell
+curl.exe -LO https://github.com/KolliKoteswararao/Tenon-v2/releases/latest/download/tenon-windows-x64.zip
+```
+
+```powershell
+Expand-Archive tenon-windows-x64.zip -DestinationPath tenon
+```
+
+```powershell
+.\tenon\tenon.exe --version
+```
+
+On macOS or Linux, with your system's file name:
+
+```sh
+curl -LO https://github.com/KolliKoteswararao/Tenon-v2/releases/latest/download/tenon-linux-x64.tar.gz
+tar -xzf tenon-linux-x64.tar.gz
+./tenon --version
+```
+
+Then move `tenon` to a folder on your `PATH`. `SHA256SUMS` on the release page
+lists each file's hash. The files are not code-signed, so Windows or macOS may
+warn about one you downloaded in a browser.
+
+The download is the command only. The web dashboard, where calls held in
+`--mode enforce` are approved, runs from this repository, as below.
+
 ## Run it locally
 
 You need Rust 1.89 or later (with a C toolchain) and Node 22.
